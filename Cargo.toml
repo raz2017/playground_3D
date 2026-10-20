@@ -1,0 +1,17 @@
+[package]
+name = "hello_rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+ash = "0.38"
+vk-mem = "0.5"
+shaderc = { version = "0.10", features = ["prefer-static-linking"] }
+sdl3 = { version = "0.20", features = ["build-from-source-static", "ash"] }
+gltf = "1.4"
+glam = "0.30"
+
+[profile.dev.package.sdl3-sys]
+opt-level = 1
+debug = false
