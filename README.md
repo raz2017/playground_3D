@@ -141,6 +141,8 @@ Dependencies are `ash` (Vulkan bindings/loading), `sdl3` (windows/events/surface
 
 The application follows the upstream lifecycle through `Application::initialize`, `load_data`, `run`, and `shutdown`. Scene import uses `load_gltf`, `load_images`, `load_samplers`, `load_materials`, `load_meshes`, `load_lights`, and `import_nodes`. Renderer setup separates synchronization, command buffers, graphics pipeline creation, descriptors, image uploads, and per-frame resource buffers.
 
+Vulkan initialization follows `create_vulkan_instance`, `create_surface`, `find_physical_device`, `create_device`, and `initialize_vma`. Shader creation and texture descriptor updates are also separate stages, and `import_node` handles each imported node. Device selection includes queue selection so it can validate presentation support for each candidate.
+
 The Rust version keeps Vulkan context and resource ownership in separate types. Their constructors and `Drop` implementations combine some upstream functions so partial initialization and error paths release resources safely. The glTF crate also imports and decodes source data before the individual loading stages.
 
 ## Port decisions

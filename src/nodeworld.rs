@@ -273,22 +273,7 @@ impl Scene {
 
     fn import_nodes(&mut self, document: &gltf::Document) -> Result<()> {
         for node in document.nodes() {
-            if node.skin().is_some() {
-                return Err("Skinned meshes are outside lesson 02".into());
-            }
-            self.nodes.push(Node {
-                name: node.name().unwrap_or("").to_owned(),
-                light: node.light().map(|light| light.index()),
-                local: Mat4::from_cols_array_2d(&node.transform().matrix()),
-                mesh: node.mesh().map(|mesh| mesh.index()),
-                // Option::map produces Option<Result<...>>; transpose turns it
-                // into Result<Option<...>>, letting ? propagate projection errors.
-                camera: node
-                    .camera()
-                    .map(|camera| Projection::from_gltf(camera.projection()))
-                    .transpose()?,
-                children: node.children().map(|child| child.index()).collect(),
-            });
+            self.nodes.push(Self::import_node(node)?);
         }
         let selected = document
             .default_scene()
@@ -296,6 +281,25 @@ impl Scene {
             .ok_or("glTF has no scene")?;
         self.roots = selected.nodes().map(|node| node.index()).collect();
         Ok(())
+    }
+
+    fn import_node(node: gltf::Node<'_>) -> Result<Node> {
+        if node.skin().is_some() {
+            return Err("Skinned meshes are outside lesson 02".into());
+        }
+        Ok(Node {
+            name: node.name().unwrap_or("").to_owned(),
+            light: node.light().map(|light| light.index()),
+            local: Mat4::from_cols_array_2d(&node.transform().matrix()),
+            mesh: node.mesh().map(|mesh| mesh.index()),
+            // Option::map produces Option<Result<...>>; transpose turns it
+            // into Result<Option<...>>, letting ? propagate projection errors.
+            camera: node
+                .camera()
+                .map(|camera| Projection::from_gltf(camera.projection()))
+                .transpose()?,
+            children: node.children().map(|child| child.index()).collect(),
+        })
     }
 
     /// Select the first camera reachable in the active scene, in document order.

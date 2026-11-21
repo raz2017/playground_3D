@@ -113,8 +113,37 @@ impl Context {
     /// On any `?` failure, the partially built context is dropped and cleaned up.
     fn new(window: &Window, validation: bool) -> Result<Self> {
         VALIDATION_ERRORS.store(0, Ordering::Relaxed);
-        // SAFETY: Input arrays live through their calls. Child handles are retained
-        // by Context and destroyed before their parents in Drop.
+        let (entry, instance) = Self::create_vulkan_instance(window, validation)?;
+        let surface_api = surface::Instance::new(&entry, &instance);
+        let mut context = Self {
+            _entry: entry,
+            instance,
+            surface_api,
+            debug: None,
+            messenger: vk::DebugUtilsMessengerEXT::null(),
+            surface: vk::SurfaceKHR::null(),
+            physical: vk::PhysicalDevice::null(),
+            device: None,
+            queue_family: 0,
+            queue: vk::Queue::null(),
+            allocator: None,
+        };
+        unsafe {
+            if validation {
+                let debug = debug_utils::Instance::new(&context._entry, &context.instance);
+                context.messenger = debug.create_debug_utils_messenger(&debug_info(), None)?;
+                context.debug = Some(debug);
+            }
+        }
+        context.create_surface(window)?;
+        (context.physical, context.queue_family) = context.find_physical_device()?;
+        println!("Vulkan 1.3; validation: {validation}");
+        context.create_device()?;
+        context.initialize_vma()?;
+        Ok(context)
+    }
+
+    fn create_vulkan_instance(window: &Window, validation: bool) -> Result<(Entry, Instance)> {
         unsafe {
             let entry = Entry::load()?;
             if entry
@@ -166,35 +195,28 @@ impl Context {
                     .push_next(&mut validation_info);
             }
             let instance = entry.create_instance(&create, None)?;
-            let surface_api = surface::Instance::new(&entry, &instance);
-            let mut context = Self {
-                _entry: entry,
-                instance,
-                surface_api,
-                debug: None,
-                messenger: vk::DebugUtilsMessengerEXT::null(),
-                surface: vk::SurfaceKHR::null(),
-                physical: vk::PhysicalDevice::null(),
-                device: None,
-                queue_family: 0,
-                queue: vk::Queue::null(),
-                allocator: None,
-            };
-            if validation {
-                let debug = debug_utils::Instance::new(&context._entry, &context.instance);
-                context.messenger = debug.create_debug_utils_messenger(&debug_info(), None)?;
-                context.debug = Some(debug);
-            }
-            context.surface = window.vulkan_create_surface(context.instance.handle())?;
+            Ok((entry, instance))
+        }
+    }
+
+    fn create_surface(&mut self, window: &Window) -> Result<()> {
+        self.surface = unsafe { window.vulkan_create_surface(self.instance.handle())? };
+        Ok(())
+    }
+
+    // Queue selection remains part of device selection: a GPU is usable only if
+    // one queue supports both graphics and presentation to this surface.
+    fn find_physical_device(&self) -> Result<(vk::PhysicalDevice, u32)> {
+        unsafe {
             // Hardware support must be queried before requesting features. Prefer
             // a discrete GPU, but only among GPUs that pass every required check.
             let mut candidates = Vec::new();
-            for physical in context.instance.enumerate_physical_devices()? {
-                let props = context.instance.get_physical_device_properties(physical);
+            for physical in self.instance.enumerate_physical_devices()? {
+                let props = self.instance.get_physical_device_properties(physical);
                 if props.api_version < API_VERSION {
                     continue;
                 }
-                let device_exts = context
+                let device_exts = self
                     .instance
                     .enumerate_device_extension_properties(physical)?;
                 if !device_exts
@@ -210,8 +232,7 @@ impl Context {
                 let mut features = vk::PhysicalDeviceFeatures2::default()
                     .push_next(&mut features12)
                     .push_next(&mut features13);
-                context
-                    .instance
+                self.instance
                     .get_physical_device_features2(physical, &mut features);
                 let core_features = features.features;
                 if features12.timeline_semaphore == vk::FALSE
@@ -229,7 +250,7 @@ impl Context {
                 {
                     continue;
                 }
-                let depth_props = context
+                let depth_props = self
                     .instance
                     .get_physical_device_format_properties(physical, DEPTH_FORMAT);
                 if !depth_props
@@ -238,28 +259,28 @@ impl Context {
                 {
                     continue;
                 }
-                if context
+                if self
                     .surface_api
-                    .get_physical_device_surface_formats(physical, context.surface)?
+                    .get_physical_device_surface_formats(physical, self.surface)?
                     .is_empty()
-                    || context
+                    || self
                         .surface_api
-                        .get_physical_device_surface_present_modes(physical, context.surface)?
+                        .get_physical_device_surface_present_modes(physical, self.surface)?
                         .is_empty()
                 {
                     continue;
                 }
-                for (index, family) in context
+                for (index, family) in self
                     .instance
                     .get_physical_device_queue_family_properties(physical)
                     .iter()
                     .enumerate()
                 {
                     if family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
-                        && context.surface_api.get_physical_device_surface_support(
+                        && self.surface_api.get_physical_device_surface_support(
                             physical,
                             index as u32,
-                            context.surface,
+                            self.surface,
                         )?
                     {
                         candidates.push((
@@ -273,17 +294,20 @@ impl Context {
             }
             candidates.sort_by_key(|candidate| candidate.0);
             let (_, physical, queue_family) = candidates.pop().ok_or("No GPU supports lesson 02: Vulkan 1.3, dynamic rendering, synchronization2, timeline semaphores, buffer device addresses, scalar layout, texture descriptor indexing, shaderInt64, multiDrawIndirect, drawIndirectFirstInstance, and presentation")?;
-            context.physical = physical;
-            context.queue_family = queue_family;
-            let props = context.instance.get_physical_device_properties(physical);
+            let props = self.instance.get_physical_device_properties(physical);
             println!(
                 "GPU: {}",
                 CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy()
             );
-            println!("Vulkan 1.3; validation: {validation}");
+            Ok((physical, queue_family))
+        }
+    }
+
+    fn create_device(&mut self) -> Result<()> {
+        unsafe {
             let priorities = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(queue_family)
+                .queue_family_index(self.queue_family)
                 .queue_priorities(&priorities)];
             let device_extensions = [swapchain::NAME.as_ptr()];
             // Querying support above does not enable features. Request them again
@@ -309,14 +333,20 @@ impl Context {
                 .enabled_extension_names(&device_extensions)
                 .push_next(&mut features12)
                 .push_next(&mut features13);
-            context.device = Some(context.instance.create_device(physical, &create, None)?);
-            context.queue = context.device().get_device_queue(queue_family, 0);
+            self.device = Some(self.instance.create_device(self.physical, &create, None)?);
+            self.queue = self.device().get_device_queue(self.queue_family, 0);
+            Ok(())
+        }
+    }
+
+    fn initialize_vma(&mut self) -> Result<()> {
+        unsafe {
             let mut allocator_info =
-                vk_mem::AllocatorCreateInfo::new(&context.instance, context.device(), physical);
+                vk_mem::AllocatorCreateInfo::new(&self.instance, self.device(), self.physical);
             allocator_info.vulkan_api_version = API_VERSION;
             allocator_info.flags = vk_mem::AllocatorCreateFlags::BUFFER_DEVICE_ADDRESS;
-            context.allocator = Some(Arc::new(vk_mem::Allocator::new(allocator_info)?));
-            Ok(context)
+            self.allocator = Some(Arc::new(vk_mem::Allocator::new(allocator_info)?));
+            Ok(())
         }
     }
     /// Borrow the initialized logical device without moving it out of Context.
@@ -729,7 +759,7 @@ impl Renderer {
     /// `kind` selects vertex or fragment compilation; `name` labels compiler errors.
     /// Vulkan copies the code during creation, so the temporary binary can go away.
     /// The returned raw handle still needs explicit destruction by the caller.
-    fn compile_shader(
+    fn create_shader_module(
         &self,
         source: &str,
         name: &str,
@@ -766,15 +796,14 @@ impl Renderer {
         )
     }
 
-    fn create_pipeline_sources(
+    fn create_shaders(
         &self,
-        format: vk::Format,
         vertex_source: &str,
         fragment_source: &str,
-    ) -> Result<vk::Pipeline> {
+    ) -> Result<(vk::ShaderModule, vk::ShaderModule)> {
         let vertex =
-            self.compile_shader(vertex_source, "shader.vert", shaderc::ShaderKind::Vertex)?;
-        let fragment = match self.compile_shader(
+            self.create_shader_module(vertex_source, "shader.vert", shaderc::ShaderKind::Vertex)?;
+        let fragment = match self.create_shader_module(
             fragment_source,
             "shader.frag",
             shaderc::ShaderKind::Fragment,
@@ -787,6 +816,16 @@ impl Renderer {
                 return Err(error);
             }
         };
+        Ok((vertex, fragment))
+    }
+
+    fn create_pipeline_sources(
+        &self,
+        format: vk::Format,
+        vertex_source: &str,
+        fragment_source: &str,
+    ) -> Result<vk::Pipeline> {
+        let (vertex, fragment) = self.create_shaders(vertex_source, fragment_source)?;
         unsafe {
             let device = self.context.device();
             let stages = [
