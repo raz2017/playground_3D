@@ -425,6 +425,7 @@ impl SceneGpu {
         upload.finish(context)?;
         gpu.create_samplers()?;
         gpu.create_descriptor_sets(texture_count)?;
+        gpu.update_texture_descriptors();
         gpu.create_resource_buffers(context, count)?;
         Ok(gpu)
     }
@@ -491,6 +492,12 @@ impl SceneGpu {
                     .descriptor_pool(self.pool)
                     .set_layouts(&[self.layout]),
             )?[0];
+        }
+        Ok(())
+    }
+
+    fn update_texture_descriptors(&self) {
+        unsafe {
             let infos: Vec<_> = self
                 .scene
                 .textures
@@ -512,7 +519,6 @@ impl SceneGpu {
                 &[],
             );
         }
-        Ok(())
     }
 
     fn create_resource_buffers(&mut self, context: &Context, count: u32) -> Result<()> {
