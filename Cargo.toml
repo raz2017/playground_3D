@@ -9,7 +9,7 @@ ash = "0.38"
 vk-mem = "0.5"
 shaderc = { version = "0.10", features = ["prefer-static-linking"] }
 sdl3 = { version = "0.20", features = ["build-from-source-static", "ash"] }
-gltf = "1.4"
+gltf = { version = "1.4", features = ["KHR_lights_punctual"] }
 glam = "0.30"
 
 [profile.dev.package.sdl3-sys]

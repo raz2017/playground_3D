@@ -9,6 +9,11 @@ layout(push_constant, scalar) uniform FrameConstants
     uint64_t vertexBufferAddress;
     uint64_t materialBufferAddress;
     uint64_t renderItemBufferAddress;
+    uint64_t lightsBufferAddress;
+    vec3 camPosition;
+	uint numDirLights;
+	uint numPointLights;
+	uint numSpotLights;
 } frameConsts;
 
 struct Vertex
@@ -24,17 +29,6 @@ layout(buffer_reference, scalar) readonly buffer VertexPtr
     Vertex vertices[];
 };
 
-struct Material
-{
-    vec4 baseColor;
-    uint colorTextureIndex;
-};
-
-layout(buffer_reference, scalar) readonly buffer MaterialPtr
-{
-    Material materials[];
-};
-
 struct RenderItem
 {
     mat4x4 wvp;
@@ -47,12 +41,11 @@ layout(buffer_reference, scalar) readonly buffer RenderItemPtr
     RenderItem renderItems[];
 };
 
-
-layout (location = 0) out vec3 outColor;
-layout (location = 1) out vec3 outNormal;
-layout (location = 2) out vec2 outUV;
-layout (location = 3) out flat uint outTextureIndex;
-layout (location = 4) out flat vec4 outMaterialBaseColor;
+layout (location = 0) out vec3 outFragW;
+layout (location = 1) out vec3 outColor;
+layout (location = 2) out vec3 outNormal;
+layout (location = 3) out vec2 outUV;
+layout (location = 4) out flat uint outMaterialIndex;
 
 void main()
 {
@@ -61,14 +54,11 @@ void main()
 
     RenderItemPtr riBuffer = RenderItemPtr(frameConsts.renderItemBufferAddress);
     RenderItem ri = riBuffer.renderItems[gl_InstanceIndex];
-
-    MaterialPtr matBuff = MaterialPtr(frameConsts.materialBufferAddress);
-    Material material = matBuff.materials[ri.materialIndex];
+    outMaterialIndex = ri.materialIndex;
 
     gl_Position = ri.wvp * vec4(v.position, 1.0);
+    outFragW = (ri.worldMatrix * vec4(v.position, 1.0)).xyz;
     outColor = v.color;
     outNormal = mat3x3(transpose(inverse(ri.worldMatrix))) * v.normal;
     outUV = v.uv;
-    outTextureIndex = material.colorTextureIndex;
-    outMaterialBaseColor = material.baseColor;
 }
