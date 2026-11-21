@@ -14,7 +14,7 @@ shaderc = { version = "0.10", features = ["prefer-static-linking"] }
 # Window creation, keyboard/events, and platform-specific Vulkan surfaces.
 sdl3 = { version = "0.20", features = ["build-from-source-static", "ash"] }
 # Import glTF assets; glam supplies vector and matrix math.
-gltf = "1.4"
+gltf = { version = "1.4", features = ["KHR_lights_punctual"] }
 glam = "0.30"
 
 # Build native SDL with the release C runtime, matching Rust and the Vulkan SDK.

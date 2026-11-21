@@ -1,100 +1,41 @@
-//! CPU scene data and glTF import. Meshes are shared by nodes; transforms are
-//! accumulated from parent to child when preparing each frame's draw list.
+//! glTF scene import and node hierarchy traversal.
 use crate::camera::{Camera, CameraAttachment, Projection};
 use crate::renderer::Result;
-use bytemuck::{Pod, Zeroable};
+use crate::resources::{Image, Light, Material, Primitive, RenderItem, Scene, Texture, Vertex};
 use glam::{Mat4, Vec3};
 use std::path::Path;
-
-// These three structs are copied directly into GPU buffers. repr(C) fixes field
-// order/layout; GLSL's `scalar` layout must agree with their sizes and offsets.
-// Pod means plain data with no padding or references; Zeroable permits all-zero
-// initialization. Copy makes assignment copy the value rather than move ownership.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct Vertex {
-    pub position: [f32; 3],
-    pub color: [f32; 3],
-    pub normal: [f32; 3],
-    pub uv: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct Material {
-    pub base_color: [f32; 4],
-    pub texture: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct RenderItem {
-    pub wvp: [f32; 16],
-    pub world: [f32; 16],
-    pub material: u32,
-}
-
-/// One indexed triangle batch. Offsets refer to the scene's shared geometry arrays.
-pub struct Primitive {
-    pub first_index: u32,
-    pub index_count: u32,
-    pub vertex_offset: i32,
-    pub material: u32,
-}
 
 /// A node places a mesh in the scene; several nodes can reference the same mesh.
 /// Store child indices rather than Rust references so the Vec can grow freely.
 pub struct Node {
+    pub name: String,
+    pub light: Option<usize>,
     pub local: Mat4,
     pub mesh: Option<usize>,
     pub camera: Option<Projection>,
     pub children: Vec<usize>,
 }
 
-/// An image plus sampling rules. Multiple textures can reuse one image.
-pub struct Texture {
-    pub image: usize,
-    pub mag: ash::vk::Filter,
-    pub min: ash::vk::Filter,
-    pub wrap_u: ash::vk::SamplerAddressMode,
-    pub wrap_v: ash::vk::SamplerAddressMode,
-}
-
-pub struct Image {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-
-/// CPU-owned data, independent of Vulkan allocations. GPU upload borrows these
-/// arrays as bytes; meshes and nodes retain indices into the shared collections.
-pub struct Scene {
-    pub vertices: Vec<Vertex>,
-    pub indices: Vec<u32>,
-    pub materials: Vec<Material>,
-    pub images: Vec<Image>,
-    pub textures: Vec<Texture>,
-    pub meshes: Vec<Vec<Primitive>>,
-    pub nodes: Vec<Node>,
-    pub roots: Vec<usize>,
-}
-
 impl Scene {
     /// Import glTF into the smaller, static scene format this renderer supports.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load_gltf(path: &Path) -> Result<Self> {
         use ash::vk::{Filter, SamplerAddressMode};
         let (document, buffers, images) = gltf::import(path)
             .map_err(|error| format!("Cannot load {}: {error}", path.display()))?;
         // Reserve slot 0 for a white texture and default material. Imported image,
         // texture, and material indices are shifted by one to keep this fallback.
         let mut scene = Self {
+            lights: Vec::new(),
             vertices: Vec::new(),
             indices: Vec::new(),
             materials: vec![Material {
                 base_color: [1.0; 4],
+                roughness: 1.0,
                 texture: 0,
+                roughness_texture: 0,
             }],
             images: vec![Image {
+                srgb: true,
                 width: 1,
                 height: 1,
                 rgba: vec![255; 4],
@@ -110,13 +51,40 @@ impl Scene {
             nodes: Vec::new(),
             roots: Vec::new(),
         };
+        scene.load_images(images)?;
+        scene.load_samplers(&document);
+        scene.load_materials(&document)?;
+        scene.load_meshes(&document, &buffers)?;
+        scene.load_lights(&document);
+        scene.import_nodes(&document)?;
+        let draws = scene.draws(Mat4::IDENTITY)?;
+        if draws.0.is_empty() {
+            return Err("Selected glTF scene has no drawable meshes".into());
+        }
+        println!(
+            "Scene: {} vertices, {} indices, {} draws, {} textures",
+            scene.vertices.len(),
+            scene.indices.len(),
+            draws.0.len(),
+            scene.textures.len()
+        );
+        Ok(scene)
+    }
+
+    fn load_images(&mut self, images: Vec<gltf::image::Data>) -> Result<()> {
         for image in images {
-            scene.images.push(Image {
+            self.images.push(Image {
+                srgb: true,
                 width: image.width,
                 height: image.height,
                 rgba: rgba_pixels(&image)?,
             });
         }
+        Ok(())
+    }
+
+    fn load_samplers(&mut self, document: &gltf::Document) {
+        use ash::vk::{Filter, SamplerAddressMode};
         let wrap = |mode| match mode {
             gltf::texture::WrappingMode::ClampToEdge => SamplerAddressMode::CLAMP_TO_EDGE,
             gltf::texture::WrappingMode::MirroredRepeat => SamplerAddressMode::MIRRORED_REPEAT,
@@ -124,7 +92,7 @@ impl Scene {
         };
         for texture in document.textures() {
             let sampler = texture.sampler();
-            scene.textures.push(Texture {
+            self.textures.push(Texture {
                 image: texture.source().index() + 1,
                 mag: if sampler.mag_filter() == Some(gltf::texture::MagFilter::Nearest) {
                     Filter::NEAREST
@@ -143,6 +111,9 @@ impl Scene {
                 wrap_v: wrap(sampler.wrap_t()),
             });
         }
+    }
+
+    fn load_materials(&mut self, document: &gltf::Document) -> Result<()> {
         for material in document.materials() {
             let pbr = material.pbr_metallic_roughness();
             if pbr
@@ -151,13 +122,43 @@ impl Scene {
             {
                 return Err("Only TEXCOORD_0 base color textures are supported".into());
             }
-            scene.materials.push(Material {
+            if pbr
+                .metallic_roughness_texture()
+                .is_some_and(|info| info.tex_coord() != 0)
+            {
+                return Err("Only TEXCOORD_0 metallic-roughness textures are supported".into());
+            }
+            // The same glTF image may be used as both color and data. Upload a
+            // separate linear image for each metallic-roughness texture.
+            let roughness_texture = if let Some(info) = pbr.metallic_roughness_texture() {
+                let mut texture = self.textures[info.texture().index() + 1].clone();
+                let mut image = self.images[texture.image].clone();
+                image.srgb = false;
+                texture.image = self.images.len();
+                self.images.push(image);
+                let index = self.textures.len() as u32;
+                self.textures.push(texture);
+                index
+            } else {
+                0
+            };
+            self.materials.push(Material {
                 base_color: pbr.base_color_factor(),
+                roughness: pbr.roughness_factor(),
+                roughness_texture,
                 texture: pbr
                     .base_color_texture()
                     .map_or(0, |info| info.texture().index() as u32 + 1),
             });
         }
+        Ok(())
+    }
+
+    fn load_meshes(
+        &mut self,
+        document: &gltf::Document,
+        buffers: &[gltf::buffer::Data],
+    ) -> Result<()> {
         for mesh in document.meshes() {
             let mut primitives = Vec::new();
             for primitive in mesh.primitives() {
@@ -223,29 +224,61 @@ impl Scene {
                 // when fetching a vertex from the combined scene vertex buffer.
                 // try_from reports overflow instead of silently truncating offsets.
                 primitives.push(Primitive {
-                    first_index: u32::try_from(scene.indices.len())?,
+                    first_index: u32::try_from(self.indices.len())?,
                     index_count: u32::try_from(local_indices.len())?,
-                    vertex_offset: i32::try_from(scene.vertices.len())?,
+                    vertex_offset: i32::try_from(self.vertices.len())?,
                     material: primitive
                         .material()
                         .index()
                         .map_or(0, |index| index as u32 + 1),
                 });
-                scene.vertices.extend((0..count).map(|i| Vertex {
+                self.vertices.extend((0..count).map(|i| Vertex {
                     position: positions[i],
                     normal: normals[i],
                     color: colors[i],
                     uv: uvs[i],
                 }));
-                scene.indices.extend(local_indices);
+                self.indices.extend(local_indices);
             }
-            scene.meshes.push(primitives);
+            self.meshes.push(primitives);
         }
+        Ok(())
+    }
+
+    fn load_lights(&mut self, document: &gltf::Document) {
+        if let Some(lights) = document.lights() {
+            for light in lights {
+                let (kind, inner, outer) = match light.kind() {
+                    gltf::khr_lights_punctual::Kind::Directional => (0, 0.0, 0.0),
+                    gltf::khr_lights_punctual::Kind::Point => (1, 0.0, 0.0),
+                    gltf::khr_lights_punctual::Kind::Spot {
+                        inner_cone_angle,
+                        outer_cone_angle,
+                    } => (2, inner_cone_angle, outer_cone_angle),
+                };
+                self.lights.push(Light {
+                    kind,
+                    position: [0.0; 3],
+                    color: light.color(),
+                    direction: [0.0, 0.0, -1.0],
+                    intensity: light.intensity(),
+                    intensity_factor: 1.0,
+                    range: light.range().unwrap_or(10000.0),
+                    inner,
+                    outer,
+                });
+            }
+        }
+    }
+
+    fn import_nodes(&mut self, document: &gltf::Document) -> Result<()> {
         for node in document.nodes() {
             if node.skin().is_some() {
                 return Err("Skinned meshes are outside lesson 02".into());
             }
-            scene.nodes.push(Node {
+            self.nodes.push(Node {
+                name: node.name().unwrap_or("").to_owned(),
+                light: node.light().map(|light| light.index()),
                 local: Mat4::from_cols_array_2d(&node.transform().matrix()),
                 mesh: node.mesh().map(|mesh| mesh.index()),
                 // Option::map produces Option<Result<...>>; transpose turns it
@@ -261,19 +294,8 @@ impl Scene {
             .default_scene()
             .or_else(|| document.scenes().next())
             .ok_or("glTF has no scene")?;
-        scene.roots = selected.nodes().map(|node| node.index()).collect();
-        let draws = scene.draws(Mat4::IDENTITY)?;
-        if draws.0.is_empty() {
-            return Err("Selected glTF scene has no drawable meshes".into());
-        }
-        println!(
-            "Scene: {} vertices, {} indices, {} draws, {} textures",
-            scene.vertices.len(),
-            scene.indices.len(),
-            draws.0.len(),
-            scene.textures.len()
-        );
-        Ok(scene)
+        self.roots = selected.nodes().map(|node| node.index()).collect();
+        Ok(())
     }
 
     /// Select the first camera reachable in the active scene, in document order.
@@ -315,6 +337,69 @@ impl Scene {
                 * camera.world_pose()
                 * Mat4::from_scale(attachment.world_scale);
         }
+    }
+
+    /// Collect lights in world space, including camera-attached lights.
+    pub fn frame_lights(&self, time: f32, flashlight_on: bool) -> Result<Vec<Light>> {
+        let mut result = Vec::new();
+        let mut stack: Vec<_> = self
+            .roots
+            .iter()
+            .map(|&id| (id, Mat4::IDENTITY, 0))
+            .collect();
+        while let Some((id, parent, depth)) = stack.pop() {
+            if depth >= self.nodes.len() {
+                return Err("Cycle in glTF node hierarchy".into());
+            }
+            let node = &self.nodes[id];
+            let world = parent * node.local;
+            if let Some(index) = node.light {
+                let mut light = self.lights[index];
+                light.position = world.transform_point3(Vec3::ZERO).to_array();
+                light.direction = world
+                    .transform_vector3(Vec3::NEG_Z)
+                    .normalize_or_zero()
+                    .to_array();
+                match node.name.as_str() {
+                    "Flashlight" if !flashlight_on => light.intensity_factor = 0.0,
+                    "RedLight" => {
+                        let a = (time * 0.95).sin();
+                        let b = (time * 15.13 + (time * 4.21).sin() * 15.0).sin();
+                        light.intensity_factor = if a < -0.8 {
+                            0.0
+                        } else if a < -0.25 {
+                            if b > 0.1 { 0.5 } else { 0.1 }
+                        } else {
+                            1.0
+                        };
+                    }
+                    "BlueLight" => {
+                        light.range = 5.0;
+                        light.intensity_factor =
+                            0.92 + (time * 1.75).sin() * 0.08 + (time * 47.11).sin() * 0.04;
+                    }
+                    _ => {}
+                }
+                result.push(light);
+            }
+            stack.extend(node.children.iter().map(|&child| (child, world, depth + 1)));
+        }
+        // Keep models without punctual lights usable, as they were in lesson 03.
+        if result.is_empty() {
+            result.push(Light {
+                kind: 0,
+                position: [0.0; 3],
+                color: [1.0; 3],
+                direction: Vec3::new(-0.75, -1.0, 0.0).normalize().to_array(),
+                intensity: 683.0,
+                intensity_factor: 1.0,
+                range: 1.0,
+                inner: 0.0,
+                outer: 0.0,
+            });
+        }
+        result.sort_by_key(|light| light.kind);
+        Ok(result)
     }
 
     /// Build matching indirect commands and shader records for this camera.
@@ -411,20 +496,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lesson04_imports_lights_and_linear_roughness_textures() {
+        let mut scene = Scene::load_gltf(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/lesson04-demo/modular-demo.gltf"),
+        )
+        .unwrap();
+        let on = scene.frame_lights(0.0, true).unwrap();
+        assert_eq!(on.len(), 3);
+        assert!(on.windows(2).all(|pair| pair[0].kind <= pair[1].kind));
+        let off = scene.frame_lights(0.0, false).unwrap();
+        assert!(
+            on.iter()
+                .zip(&off)
+                .any(|(a, b)| a.kind == 2 && a.intensity_factor > 0.0 && b.intensity_factor == 0.0)
+        );
+        let material = scene
+            .materials
+            .iter()
+            .find(|m| m.roughness_texture != 0)
+            .unwrap();
+        let texture = &scene.textures[material.roughness_texture as usize];
+        assert!(!scene.images[texture.image].srgb);
+        let camera = scene.initial_camera().unwrap();
+        scene.update_camera(&camera);
+        assert!(
+            scene
+                .frame_lights(1.0, true)
+                .unwrap()
+                .iter()
+                .all(|light| light.position.iter().all(|v| v.is_finite()))
+        );
+        assert_eq!(size_of::<Light>(), 60);
+    }
+
+    #[test]
     fn shader_scalar_layout_matches_rust() {
         // These strides are used by the upstream GLSL buffer-reference arrays.
         assert_eq!(size_of::<Vertex>(), 44);
-        assert_eq!(size_of::<Material>(), 20);
+        assert_eq!(size_of::<Material>(), 28);
         assert_eq!(size_of::<RenderItem>(), 132);
         assert_eq!(std::mem::offset_of!(Vertex, uv), 36);
-        assert_eq!(std::mem::offset_of!(Material, texture), 16);
+        assert_eq!(std::mem::offset_of!(Material, texture), 20);
         assert_eq!(std::mem::offset_of!(RenderItem, material), 128);
     }
 
     #[test]
     fn demo_import_preserves_shared_mesh_materials_and_parent_transforms() {
         let scene =
-            Scene::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf")).unwrap();
+            Scene::load_gltf(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf"))
+                .unwrap();
         assert_eq!(scene.meshes.len(), 1);
         assert_eq!(scene.meshes[0].len(), 2);
         assert_eq!(scene.images.len(), 2);
@@ -451,7 +571,8 @@ mod tests {
     #[test]
     fn cyclic_hierarchy_is_rejected() {
         let mut scene =
-            Scene::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf")).unwrap();
+            Scene::load_gltf(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf"))
+                .unwrap();
         scene.nodes[1].children.push(0);
         assert!(scene.draws(Mat4::IDENTITY).is_err());
     }
@@ -459,7 +580,8 @@ mod tests {
     #[test]
     fn imports_camera_projection_and_parent_transform() {
         let scene =
-            Scene::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf")).unwrap();
+            Scene::load_gltf(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf"))
+                .unwrap();
         let camera = scene.initial_camera().unwrap();
         let world = scene.nodes[0].local * scene.nodes[3].local;
         assert!(
@@ -483,7 +605,8 @@ mod tests {
     #[test]
     fn camera_selection_ignores_inactive_nodes_and_uses_fallback() {
         let mut scene =
-            Scene::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf")).unwrap();
+            Scene::load_gltf(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf"))
+                .unwrap();
         // The camera still exists in nodes but is no longer in the active hierarchy.
         scene.nodes[0].children.retain(|&id| id != 3);
         let fallback = scene.initial_camera().unwrap();
@@ -497,7 +620,8 @@ mod tests {
     #[test]
     fn camera_motion_moves_attached_meshes_in_world_space() {
         let mut scene =
-            Scene::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf")).unwrap();
+            Scene::load_gltf(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf"))
+                .unwrap();
         scene.nodes[0].children.retain(|&id| id != 1);
         scene.nodes[3].children.push(1);
         let mut camera = scene.initial_camera().unwrap();

@@ -2,7 +2,7 @@
 //! Uploads finish before their staging resources are released. Host writes are
 //! flushed for non-coherent memory; frame data is rewritten only after its wait.
 use super::{Context, FRAMES_IN_FLIGHT, Result, image_range};
-use crate::{camera::Camera, scene::Scene};
+use crate::{camera::Camera, resources::Scene};
 use ash::{Device, vk};
 use std::sync::Arc;
 use vk_mem::Alloc;
@@ -145,7 +145,7 @@ impl TextureImage {
     fn upload(
         context: &Context,
         upload: &mut Upload,
-        source: &crate::scene::Image,
+        source: &crate::resources::Image,
     ) -> Result<Self> {
         let allocator = context.allocator().clone();
         let device = context.device().clone();
@@ -156,9 +156,14 @@ impl TextureImage {
         };
         // Base-color textures use sRGB: sampling decodes RGB to linear values
         // for lighting. Alpha is not sRGB-decoded. This lesson uploads one mip.
+        let format = if source.srgb {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
         let info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_SRGB)
+            .format(format)
             .extent(extent)
             .mip_levels(1)
             .array_layers(1)
@@ -186,7 +191,7 @@ impl TextureImage {
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(vk::Format::R8G8B8A8_SRGB)
+                    .format(format)
                     .subresource_range(image_range(vk::ImageAspectFlags::COLOR)),
                 None,
             )?;
@@ -311,7 +316,9 @@ impl Upload {
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .dst_stage_mask(
-                    vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::INDEX_INPUT,
+                    vk::PipelineStageFlags2::VERTEX_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::INDEX_INPUT,
                 )
                 .dst_access_mask(
                     vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::INDEX_READ,
@@ -348,6 +355,19 @@ impl Drop for Upload {
 struct FrameData {
     indirect: Buffer,
     items: Buffer,
+    lights: Buffer,
+    constants: FrameConstants,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameConstants {
+    vertex: u64,
+    material: u64,
+    items: u64,
+    lights: u64,
+    camera: [f32; 3],
+    counts: [u32; 3],
 }
 
 pub(super) struct SceneGpu {
@@ -364,6 +384,8 @@ pub(super) struct SceneGpu {
     draw_count: u32,
     max_draw_count: u32,
     pub scene: Scene,
+    started: std::time::Instant,
+    pub flashlight_on: bool,
 }
 
 impl SceneGpu {
@@ -405,11 +427,13 @@ impl SceneGpu {
             draw_count: count,
             max_draw_count: props.limits.max_draw_indirect_count,
             scene,
+            started: std::time::Instant::now(),
+            flashlight_on: true,
         };
         // Declare upload after gpu: on failure it waits before gpu resources are dropped.
         let mut upload = Upload::new(context)?;
         // bytemuck::cast_slice borrows Pod arrays as bytes without allocating or
-        // serializing. The Rust/GLSL layout agreement is checked in scene's tests.
+        // serializing. The Rust/GLSL layout agreement is checked in nodeworld's tests.
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         gpu.vertex = Some(Buffer::upload(
@@ -430,14 +454,26 @@ impl SceneGpu {
             bytemuck::cast_slice(&gpu.scene.materials),
             storage,
         )?);
-        for source in &gpu.scene.images {
-            gpu.images
-                .push(TextureImage::upload(context, &mut upload, source)?);
-        }
+        gpu.upload_images(context, &mut upload)?;
         upload.finish(context)?;
-        for texture in &gpu.scene.textures {
+        gpu.create_samplers()?;
+        gpu.create_descriptor_sets(texture_count)?;
+        gpu.create_resource_buffers(context, count)?;
+        Ok(gpu)
+    }
+
+    fn upload_images(&mut self, context: &Context, upload: &mut Upload) -> Result<()> {
+        for source in &self.scene.images {
+            self.images
+                .push(TextureImage::upload(context, upload, source)?);
+        }
+        Ok(())
+    }
+
+    fn create_samplers(&mut self) -> Result<()> {
+        for texture in &self.scene.textures {
             let sampler = unsafe {
-                gpu.device.create_sampler(
+                self.device.create_sampler(
                     &vk::SamplerCreateInfo::default()
                         .mag_filter(texture.mag)
                         .min_filter(texture.min)
@@ -449,8 +485,12 @@ impl SceneGpu {
                     None,
                 )?
             };
-            gpu.samplers.push(sampler);
+            self.samplers.push(sampler);
         }
+        Ok(())
+    }
+
+    fn create_descriptor_sets(&mut self, texture_count: u32) -> Result<()> {
         unsafe {
             // One descriptor set exposes all textures at binding 0. A descriptor
             // pairs each image view with a sampler; material indices select entries.
@@ -465,7 +505,7 @@ impl SceneGpu {
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
             let mut binding_flags =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-            gpu.layout = gpu.device.create_descriptor_set_layout(
+            self.layout = self.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default()
                     .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
                     .bindings(&bindings)
@@ -476,41 +516,54 @@ impl SceneGpu {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: texture_count,
             }];
-            gpu.pool = gpu.device.create_descriptor_pool(
+            self.pool = self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
                     .max_sets(1)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            gpu.set = gpu.device.allocate_descriptor_sets(
+            self.set = self.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(gpu.pool)
-                    .set_layouts(&[gpu.layout]),
+                    .descriptor_pool(self.pool)
+                    .set_layouts(&[self.layout]),
             )?[0];
-            let infos: Vec<_> = gpu
+            let infos: Vec<_> = self
                 .scene
                 .textures
                 .iter()
                 .enumerate()
                 .map(|(i, texture)| {
                     vk::DescriptorImageInfo::default()
-                        .sampler(gpu.samplers[i])
-                        .image_view(gpu.images[texture.image].view)
+                        .sampler(self.samplers[i])
+                        .image_view(self.images[texture.image].view)
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 })
                 .collect();
-            gpu.device.update_descriptor_sets(
+            self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
-                    .dst_set(gpu.set)
+                    .dst_set(self.set)
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(&infos)],
                 &[],
             );
         }
+        Ok(())
+    }
+
+    fn create_resource_buffers(&mut self, context: &Context, count: u32) -> Result<()> {
+        let storage =
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         for _ in 0..FRAMES_IN_FLIGHT {
-            gpu.frames.push(FrameData {
+            self.frames.push(FrameData {
+                constants: bytemuck::Zeroable::zeroed(),
+                lights: Buffer::new(
+                    context,
+                    (self.scene.nodes.len() + 1) * size_of::<crate::resources::Light>(),
+                    storage,
+                    true,
+                )?,
                 indirect: Buffer::new(
                     context,
                     count as usize * size_of::<vk::DrawIndexedIndirectCommand>(),
@@ -519,13 +572,13 @@ impl SceneGpu {
                 )?,
                 items: Buffer::new(
                     context,
-                    count as usize * size_of::<crate::scene::RenderItem>(),
+                    count as usize * size_of::<crate::resources::RenderItem>(),
                     storage,
                     true,
                 )?,
             });
         }
-        Ok(gpu)
+        Ok(())
     }
 
     /// Refresh a frame slot after Renderer has waited for its timeline value.
@@ -540,6 +593,27 @@ impl SceneGpu {
                 commands.as_ptr().cast::<u8>(),
                 commands.len() * size_of::<vk::DrawIndexedIndirectCommand>(),
             )
+        };
+        let lights = self
+            .scene
+            .frame_lights(self.started.elapsed().as_secs_f32(), self.flashlight_on)?;
+        let mut counts = [0u32; 3];
+        for light in &lights {
+            counts[light.kind as usize] += 1;
+        }
+        self.frames[frame]
+            .lights
+            .write(bytemuck::cast_slice(&lights))?;
+        self.frames[frame].constants = FrameConstants {
+            vertex: self.vertex.as_ref().unwrap().address,
+            material: self.material.as_ref().unwrap().address,
+            items: self.frames[frame].items.address,
+            lights: self.frames[frame].lights.address,
+            camera: camera
+                .world_pose()
+                .transform_point3(glam::Vec3::ZERO)
+                .to_array(),
+            counts,
         };
         self.frames[frame].indirect.write(bytes)?;
         self.frames[frame]
@@ -560,19 +634,13 @@ impl SceneGpu {
                 &[self.set],
                 &[],
             );
-            // Push constants carry only three u64 addresses (24 bytes). Actual
-            // vertices, materials, and matrices remain in the referenced buffers.
-            let addresses = [
-                self.vertex.as_ref().unwrap().address,
-                self.material.as_ref().unwrap().address,
-                self.frames[frame].items.address,
-            ];
+            // Push constants reference frame buffers and carry camera and light counts.
             self.device.cmd_push_constants(
                 command,
                 layout,
-                vk::ShaderStageFlags::VERTEX,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                 0,
-                bytemuck::cast_slice(&addresses),
+                bytemuck::bytes_of(&self.frames[frame].constants),
             );
             self.device.cmd_bind_index_buffer(
                 command,

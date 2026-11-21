@@ -1,7 +1,6 @@
 //! Lesson 03 camera math and controls, kept separate from SDL and Vulkan calls.
 //! A camera pose places it in world space; its inverse is the view matrix that
 //! moves the world into camera space. Angles and glTF field of view use radians.
-use crate::collision::CollisionWorld;
 use crate::renderer::Result;
 use glam::{Mat4, Quat, Vec3};
 
@@ -123,9 +122,6 @@ pub struct Camera {
     pub projection: Projection,
     pub attachment: Option<CameraAttachment>,
     jump: Option<Jump>,
-    collision: Option<CollisionWorld>,
-    vertical_velocity: f32,
-    grounded: bool,
 }
 
 impl Default for Camera {
@@ -145,9 +141,6 @@ impl Default for Camera {
             },
             attachment: None,
             jump: None,
-            collision: None,
-            vertical_velocity: 0.0,
-            grounded: false,
         }
     }
 }
@@ -182,7 +175,7 @@ impl Camera {
     pub fn mouse_look(&mut self, xrel: f32, yrel: f32) {
         // SDL gives relative pixels, not a speed. Do not multiply mouse deltas
         // by dt: that would make sensitivity vary with the frame rate.
-        let sensitivity = 0.3_f32.to_radians();
+        let sensitivity = 0.2_f32.to_radians();
         self.yaw -= xrel * sensitivity;
         self.pitch = Self::clamp_pitch(self.pitch - yrel * sensitivity);
     }
@@ -197,22 +190,8 @@ impl Camera {
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
     }
 
-    pub fn set_collision(&mut self, world: CollisionWorld) {
-        self.grounded = world.move_player(self.position, -Vec3::Y * 0.01).grounded;
-        self.collision = Some(world);
-        self.jump = None;
-        self.vertical_velocity = 0.0;
-    }
-
-    /// Collision-backed walking requires support; standalone cameras use a flat floor.
+    /// Jump returns to the height where it started.
     pub fn jump(&mut self) {
-        if self.collision.is_some() {
-            if self.mode == CameraMode::FirstPerson && !self.fly && self.grounded {
-                self.vertical_velocity = JUMP_SPEED;
-                self.grounded = false;
-            }
-            return;
-        }
         if self.mode == CameraMode::FirstPerson && !self.fly && self.jump.is_none() {
             self.jump = Some(Jump {
                 landing_height: self.position.y,
@@ -225,11 +204,6 @@ impl Camera {
         self.fly = fly;
         // Switching movement modes ends the jump at the current height.
         self.jump = None;
-        self.vertical_velocity = 0.0;
-        self.grounded = self
-            .collision
-            .as_ref()
-            .is_some_and(|world| world.move_player(self.position, -Vec3::Y * 0.01).grounded);
     }
 
     pub fn update(&mut self, keys: &sdl3::keyboard::KeyboardState<'_>, dt: f32) {
@@ -264,39 +238,6 @@ impl Camera {
                     Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos())
                 };
                 let movement = (right * strafe + direction * forward) * step;
-                if let Some(world) = &self.collision
-                    && !self.fly
-                {
-                    // Small physics steps handle jump apices and contact changes.
-                    let steps = (dt / (1.0 / 120.0)).ceil().max(1.0) as u32;
-                    let tick = dt / steps as f32;
-                    for _ in 0..steps {
-                        let vertical = self.vertical_velocity * tick - 0.5 * GRAVITY * tick * tick;
-                        self.vertical_velocity -= GRAVITY * tick;
-                        let motion = world.move_player(
-                            self.position,
-                            movement / steps as f32 + Vec3::Y * vertical,
-                        );
-                        self.position = motion.position;
-                        self.grounded = motion.grounded;
-                        if (motion.grounded && self.vertical_velocity < 0.0)
-                            || (motion.ceiling && self.vertical_velocity > 0.0)
-                        {
-                            self.vertical_velocity = 0.0;
-                        }
-                        // Keep contact across the small separation used by the
-                        // collision solver, so Space works reliably when resting.
-                        if self.vertical_velocity <= 0.0 && !self.grounded {
-                            let support = world.move_player(self.position, -Vec3::Y * 0.01);
-                            if support.grounded {
-                                self.position = support.position;
-                                self.grounded = true;
-                                self.vertical_velocity = 0.0;
-                            }
-                        }
-                    }
-                    return;
-                }
                 self.position += movement;
                 if self.fly {
                     self.jump = None;

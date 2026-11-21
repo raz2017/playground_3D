@@ -24,7 +24,7 @@ use std::{
 };
 use vk_mem::Alloc;
 mod scene_gpu;
-use crate::{camera::Camera, scene::Scene};
+use crate::{camera::Camera, resources::Scene};
 use scene_gpu::SceneGpu;
 
 /// A shared result type: success holds T, failure holds a heap-allocated error.
@@ -608,36 +608,59 @@ impl Renderer {
             recreations: 0,
         };
         renderer.scene = Some(SceneGpu::new(&renderer.context, scene)?);
+        renderer.create_sync_resources()?;
+        renderer.create_pipeline_layout()?;
+        renderer.create_command_buffers()?;
+        let (width, height) = window.size_in_pixels();
+        if width != 0 && height != 0 {
+            renderer.recreate_swapchain(width, height)?;
+        }
+        Ok(renderer)
+    }
+    fn create_sync_resources(&mut self) -> Result<()> {
         unsafe {
-            let device = renderer.context.device();
+            let device = self.context.device();
             let mut kind = vk::SemaphoreTypeCreateInfo::default()
                 .semaphore_type(vk::SemaphoreType::TIMELINE)
                 .initial_value(0);
-            renderer.timeline = device.create_semaphore(
+            self.timeline = device.create_semaphore(
                 &vk::SemaphoreCreateInfo::default().push_next(&mut kind),
                 None,
             )?;
+        }
+        Ok(())
+    }
+
+    fn create_pipeline_layout(&mut self) -> Result<()> {
+        unsafe {
+            let device = self.context.device();
             // A pipeline layout describes shader resource bindings and push constants.
-            // Three buffer addresses reach the vertex shader through push constants;
-            // the fragment shader samples the scene's global texture descriptor array.
-            let layouts = [renderer.scene.as_ref().unwrap().layout];
+            // Both shader stages share buffer addresses, camera position, and light counts.
+            let layouts = [self.scene.as_ref().unwrap().layout];
             let constants = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::VERTEX)
-                .size(24)];
-            renderer.pipeline_layout = device.create_pipeline_layout(
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                .size(56)];
+            self.pipeline_layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
                     .push_constant_ranges(&constants),
                 None,
             )?;
+        }
+        Ok(())
+    }
+
+    fn create_command_buffers(&mut self) -> Result<()> {
+        unsafe {
+            let device = self.context.device();
             for _ in 0..FRAMES_IN_FLIGHT {
-                renderer.frames.push(Frame::default());
-                let frame = renderer.frames.last_mut().unwrap();
+                self.frames.push(Frame::default());
+                let frame = self.frames.last_mut().unwrap();
                 frame.acquired =
                     device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
                 frame.pool = device.create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(renderer.context.queue_family),
+                        .queue_family_index(self.context.queue_family),
                     None,
                 )?;
                 frame.command = device.allocate_command_buffers(
@@ -648,12 +671,9 @@ impl Renderer {
                 )?[0];
             }
         }
-        let (width, height) = window.size_in_pixels();
-        if width != 0 && height != 0 {
-            renderer.recreate_swapchain(width, height)?;
-        }
-        Ok(renderer)
+        Ok(())
     }
+
     /// Mark the swapchain for replacement on the next render call.
     /// `&mut self` is an exclusive mutable borrow: this method changes the renderer.
     /// Deferring the work lets the event loop report size changes cheaply.
@@ -688,7 +708,7 @@ impl Renderer {
             let format = swapchain.format;
             let extent = swapchain.extent;
             if format != self.pipeline_format {
-                let pipeline = self.create_pipeline(format)?;
+                let pipeline = self.create_graphics_pipeline(format)?;
                 unsafe {
                     if self.pipeline != vk::Pipeline::null() {
                         self.context.device().destroy_pipeline(self.pipeline, None);
@@ -738,14 +758,24 @@ impl Renderer {
     /// Dynamic rendering declares attachment formats without creating a render pass.
     /// Shader modules are temporary: after pipeline creation they can be destroyed.
     /// include_str! embeds the shader files at Rust compile time as string slices.
-    fn create_pipeline(&self, format: vk::Format) -> Result<vk::Pipeline> {
-        let vertex = self.compile_shader(
+    fn create_graphics_pipeline(&self, format: vk::Format) -> Result<vk::Pipeline> {
+        self.create_pipeline_sources(
+            format,
             include_str!("shaders/shader.vert"),
-            "shader.vert",
-            shaderc::ShaderKind::Vertex,
-        )?;
-        let fragment = match self.compile_shader(
             include_str!("shaders/shader.frag"),
+        )
+    }
+
+    fn create_pipeline_sources(
+        &self,
+        format: vk::Format,
+        vertex_source: &str,
+        fragment_source: &str,
+    ) -> Result<vk::Pipeline> {
+        let vertex =
+            self.compile_shader(vertex_source, "shader.vert", shaderc::ShaderKind::Vertex)?;
+        let fragment = match self.compile_shader(
+            fragment_source,
             "shader.frag",
             shaderc::ShaderKind::Fragment,
         ) {
@@ -834,6 +864,28 @@ impl Renderer {
     /// The acquire semaphore protects the image, the presentation semaphore orders
     /// display after rendering, and the timeline protects reuse of frame resources.
     /// Ok(()) may also mean no frame was submitted, such as during a surface resize.
+    /// Compile new sources before replacing the in-use pipeline, preserving the
+    /// previous pipeline if either compilation or pipeline creation fails.
+    pub fn reload_shaders(&mut self) -> Result<()> {
+        let (vertex, fragment) = crate::utils::read_shader_sources()?;
+        let pipeline = self.create_pipeline_sources(self.pipeline_format, &vertex, &fragment)?;
+        unsafe {
+            if let Err(error) = self.context.device().device_wait_idle() {
+                self.context.device().destroy_pipeline(pipeline, None);
+                return Err(error.into());
+            }
+            self.context.device().destroy_pipeline(self.pipeline, None);
+        }
+        self.pipeline = pipeline;
+        Ok(())
+    }
+
+    pub fn toggle_flashlight(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene.flashlight_on = !scene.flashlight_on;
+        }
+    }
+
     pub fn render(
         &mut self,
         width: u32,
