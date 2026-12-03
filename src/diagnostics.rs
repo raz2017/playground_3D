@@ -10,6 +10,7 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    /// Initialize the FPS sampler and its initial display label.
     pub fn new() -> Self {
         Self {
             visible: false,
@@ -19,6 +20,7 @@ impl Diagnostics {
         }
     }
 
+    /// Show or hide the overlay and restart the sampling interval.
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         self.reset();
@@ -153,6 +155,7 @@ pub unsafe fn draw(device: &Device, command: vk::CommandBuffer, extent: vk::Exte
 mod tests {
     use super::*;
 
+    /// Check that samples frames and resets on toggle.
     #[test]
     fn samples_frames_and_resets_on_toggle() {
         let mut diagnostics = Diagnostics::new();
@@ -170,6 +173,7 @@ mod tests {
         assert_eq!(diagnostics.frames, 0);
     }
 
+    /// Check that clips rectangles to tiny windows.
     #[test]
     fn clips_rectangles_to_tiny_windows() {
         let extent = vk::Extent2D {

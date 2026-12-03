@@ -13,6 +13,7 @@ import struct
 SCENE = Path(__file__).resolve().parents[1] / "assets/modular-demo/modular-demo.gltf"
 
 
+# Append the generated mesh and its materials to the demo glTF scene.
 def main():
     gltf = json.loads(SCENE.read_text(encoding="utf-8"))
     if any(node.get("name") == "Trash can" for node in gltf["nodes"]):
@@ -22,6 +23,7 @@ def main():
     data = bytearray()
     buffer_index = len(gltf["buffers"])
 
+    # Append aligned binary data and describe it with a glTF buffer view and accessor.
     def accessor(values, fmt, shape, component=5126, target=34962, **extra):
         while len(data) % 4:
             data.append(0)
@@ -36,6 +38,7 @@ def main():
                                   "count": len(values), "type": shape, **extra})
         return index
 
+    # Add a material and return its index for the generated primitives.
     def material(name, color):
         index = len(gltf["materials"])
         gltf["materials"].append({"name": name, "pbrMetallicRoughness": {
@@ -49,6 +52,7 @@ def main():
     accent = material("Trash can - orange marker", (0.9, 0.32, 0.055))
     parts = {key: ([], [], []) for key in (steel, rim, interior, accent)}
 
+    # Append a flat-shaded quad as two indexed triangles.
     def quad(mat, points):
         positions, normals, indices = parts[mat]
         a, b, c, _ = points
@@ -63,6 +67,7 @@ def main():
         normals.extend([normal] * 4)
         indices.extend((start + i,) for i in (0, 1, 2, 0, 2, 3))
 
+    # Build a 24-sided strip between two circular edges.
     def ring(r1, y1, r2, y2, mat):
         for i in range(24):
             a = 2 * math.pi * i / 24
@@ -72,6 +77,7 @@ def main():
                        (r2*math.cos(b), y2, r2*math.sin(b)),
                        (r1*math.cos(b), y1, r1*math.sin(b))])
 
+    # Build six flat-shaded faces around a center and size.
     def box(center, size, mat):
         faces = [((0, 0, 1), [(-1,-1,1), (1,-1,1), (1,1,1), (-1,1,1)]),
                  ((0, 0, -1), [(1,-1,-1), (-1,-1,-1), (-1,1,-1), (1,1,-1)]),

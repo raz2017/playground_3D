@@ -1,4 +1,8 @@
 //! glTF scene import and node hierarchy traversal.
+//! The `gltf` crate parses the asset and decodes buffers and images; it does not
+//! create Vulkan objects. We convert its data into our CPU `Scene`, then the
+//! renderer uploads it. `glam` supplies the matrices used to combine a node's
+//! local transform with its parents, placing shared meshes in world space.
 use crate::camera::{Camera, CameraAttachment, Projection};
 use crate::renderer::Result;
 use crate::resources::{Image, Light, Material, Primitive, RenderItem, Scene, Texture, Vertex};
@@ -20,6 +24,8 @@ impl Scene {
     /// Import glTF into the smaller, static scene format this renderer supports.
     pub fn load_gltf(path: &Path) -> Result<Self> {
         use ash::vk::{Filter, SamplerAddressMode};
+        // The document describes the scene, buffers contain mesh bytes, and
+        // images contain decoded pixels. The crate resolves supported asset data.
         let (document, buffers, images) = gltf::import(path)
             .map_err(|error| format!("Cannot load {}: {error}", path.display()))?;
         // Reserve slot 0 for a white texture and default material. Imported image,
@@ -71,6 +77,7 @@ impl Scene {
         Ok(scene)
     }
 
+    /// Convert decoded glTF images to RGBA bytes for later GPU texture upload.
     fn load_images(&mut self, images: Vec<gltf::image::Data>) -> Result<()> {
         for image in images {
             self.images.push(Image {
@@ -83,6 +90,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Translate glTF texture and sampler settings into the scene's texture records.
     fn load_samplers(&mut self, document: &gltf::Document) {
         use ash::vk::{Filter, SamplerAddressMode};
         let wrap = |mode| match mode {
@@ -113,6 +121,7 @@ impl Scene {
         }
     }
 
+    /// Import material factors and texture references, using fallback textures where needed.
     fn load_materials(&mut self, document: &gltf::Document) -> Result<()> {
         for material in document.materials() {
             let pbr = material.pbr_metallic_roughness();
@@ -154,6 +163,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Pack mesh primitive attributes and indices into shared CPU arrays for GPU upload and indexed draws.
     fn load_meshes(
         &mut self,
         document: &gltf::Document,
@@ -245,6 +255,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Import supported glTF punctual lights into CPU scene records.
     fn load_lights(&mut self, document: &gltf::Document) {
         if let Some(lights) = document.lights() {
             for light in lights {
@@ -271,6 +282,7 @@ impl Scene {
         }
     }
 
+    /// Import the node hierarchy and retain the roots of the selected scene.
     fn import_nodes(&mut self, document: &gltf::Document) -> Result<()> {
         for node in document.nodes() {
             self.nodes.push(Self::import_node(node)?);
@@ -283,6 +295,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Convert a glTF node's local transform and references into the renderer's scene representation.
     fn import_node(node: gltf::Node<'_>) -> Result<Node> {
         if node.skin().is_some() {
             return Err("Skinned meshes are outside lesson 02".into());
@@ -499,6 +512,7 @@ fn rgba_pixels(image: &gltf::image::Data) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// Check that lesson04 imports lights and linear roughness textures.
     #[test]
     fn lesson04_imports_lights_and_linear_roughness_textures() {
         let mut scene = Scene::load_gltf(
@@ -533,6 +547,7 @@ mod tests {
         assert_eq!(size_of::<Light>(), 60);
     }
 
+    /// Check that shader scalar layout matches rust.
     #[test]
     fn shader_scalar_layout_matches_rust() {
         // These strides are used by the upstream GLSL buffer-reference arrays.
@@ -544,6 +559,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RenderItem, material), 128);
     }
 
+    /// Check that demo import preserves shared mesh materials and parent transforms.
     #[test]
     fn demo_import_preserves_shared_mesh_materials_and_parent_transforms() {
         let scene =
@@ -572,6 +588,7 @@ mod tests {
         assert_eq!(commands[1].vertex_offset, commands[3].vertex_offset);
     }
 
+    /// Check that cyclic hierarchy is rejected.
     #[test]
     fn cyclic_hierarchy_is_rejected() {
         let mut scene =
@@ -581,6 +598,7 @@ mod tests {
         assert!(scene.draws(Mat4::IDENTITY).is_err());
     }
 
+    /// Check that imports camera projection and parent transform.
     #[test]
     fn imports_camera_projection_and_parent_transform() {
         let scene =
@@ -606,6 +624,7 @@ mod tests {
         assert_eq!(camera.attachment.unwrap().node, 3);
     }
 
+    /// Check that camera selection ignores inactive nodes and uses fallback.
     #[test]
     fn camera_selection_ignores_inactive_nodes_and_uses_fallback() {
         let mut scene =
@@ -621,6 +640,7 @@ mod tests {
         assert_eq!(scene.initial_camera().unwrap().attachment.unwrap().node, 1);
     }
 
+    /// Check that camera motion moves attached meshes in world space.
     #[test]
     fn camera_motion_moves_attached_meshes_in_world_space() {
         let mut scene =
@@ -644,6 +664,7 @@ mod tests {
         assert_eq!(before[2].world, after[2].world);
     }
 
+    /// Check that converts gray alpha and sixteen bit images.
     #[test]
     fn converts_gray_alpha_and_sixteen_bit_images() {
         let gray = gltf::image::Data {

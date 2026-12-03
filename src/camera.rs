@@ -1,6 +1,9 @@
 //! Lesson 03 camera math and controls, kept separate from SDL and Vulkan calls.
 //! A camera pose places it in world space; its inverse is the view matrix that
 //! moves the world into camera space. Angles and glTF field of view use radians.
+//! `glam` provides Vec3 (3D position/direction), Quat (rotation), and Mat4
+//! (4x4 transform). A view-projection matrix first applies view, then projection;
+//! the vertex shader uses it to place geometry in clip space.
 use crate::renderer::Result;
 use glam::{Mat4, Quat, Vec3};
 
@@ -28,6 +31,7 @@ pub enum Projection {
 }
 
 impl Projection {
+    /// Convert and validate a glTF camera projection for use by the viewer.
     pub fn from_gltf(projection: gltf::camera::Projection<'_>) -> Result<Self> {
         let result = match projection {
             gltf::camera::Projection::Perspective(p) => Self::Perspective {
@@ -73,6 +77,7 @@ impl Projection {
         Ok(result)
     }
 
+    /// Build a projection matrix for the current viewport aspect ratio and Vulkan depth range.
     fn matrix(self, aspect: f32) -> Mat4 {
         // Use the drawable aspect for perspective cameras, as in the lesson, so
         // resizing updates the projection. An omitted glTF zfar means infinity.
@@ -125,6 +130,7 @@ pub struct Camera {
 }
 
 impl Default for Camera {
+    /// Provide a usable fallback camera when the scene has no active camera.
     fn default() -> Self {
         Self {
             mode: CameraMode::FirstPerson,
@@ -164,6 +170,7 @@ impl Camera {
         })
     }
 
+    /// Switch to an orbit camera centered on the world origin.
     pub fn orbit(&mut self) {
         self.jump = None;
         self.mode = CameraMode::Orbit;
@@ -172,6 +179,7 @@ impl Camera {
         self.distance = 3.0;
     }
 
+    /// Turn mouse movement into yaw and pitch changes for a first-person camera.
     pub fn mouse_look(&mut self, xrel: f32, yrel: f32) {
         // SDL gives relative pixels, not a speed. Do not multiply mouse deltas
         // by dt: that would make sensitivity vary with the frame rate.
@@ -180,11 +188,13 @@ impl Camera {
         self.pitch = Self::clamp_pitch(self.pitch - yrel * sensitivity);
     }
 
+    /// Keep pitch away from the vertical singularity so the camera cannot flip.
     fn clamp_pitch(pitch: f32) -> f32 {
         let limit = std::f32::consts::FRAC_PI_2 - 0.01;
         pitch.clamp(-limit, limit)
     }
 
+    /// Combine yaw and pitch into the camera orientation quaternion.
     fn orientation(&self) -> Quat {
         // First pitch around local X, then yaw around world Y; no roll.
         Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
@@ -200,12 +210,14 @@ impl Camera {
         }
     }
 
+    /// Change the movement mode and end any active jump.
     pub fn set_flying(&mut self, fly: bool) {
         self.fly = fly;
         // Switching movement modes ends the jump at the current height.
         self.jump = None;
     }
 
+    /// Translate SDL keyboard state into movement axes and advance the camera by elapsed seconds.
     pub fn update(&mut self, keys: &sdl3::keyboard::KeyboardState<'_>, dt: f32) {
         use sdl3::keyboard::Scancode;
         let axis = |positive, negative| {
@@ -254,6 +266,7 @@ impl Camera {
         }
     }
 
+    /// Build the world-to-camera transform for the current camera mode.
     fn view(&self) -> Mat4 {
         match self.mode {
             CameraMode::FirstPerson => {
@@ -274,6 +287,7 @@ impl Camera {
         }
     }
 
+    /// Return the camera-to-world transform, including the orbit camera position.
     pub fn world_pose(&self) -> Mat4 {
         match self.mode {
             CameraMode::FirstPerson => {
@@ -283,6 +297,7 @@ impl Camera {
         }
     }
 
+    /// Combine projection and view matrices to transform world positions into clip space.
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
         self.projection.matrix(aspect) * self.view()
     }
@@ -292,6 +307,7 @@ impl Camera {
 mod tests {
     use super::*;
 
+    /// Check that jump rises moves and lands at takeoff height.
     #[test]
     fn jump_rises_moves_and_lands_at_takeoff_height() {
         let mut camera = Camera::default();
@@ -312,6 +328,7 @@ mod tests {
         assert!(camera.jump.is_some());
     }
 
+    /// Check that jump is frame rate independent.
     #[test]
     fn jump_is_frame_rate_independent() {
         let mut camera = Camera::default();
@@ -325,6 +342,7 @@ mod tests {
         assert!(camera.position.abs_diff_eq(split.position, 1e-5));
     }
 
+    /// Check that jump is disabled in fly and orbit modes.
     #[test]
     fn jump_is_disabled_in_fly_and_orbit_modes() {
         let mut camera = Camera::default();
@@ -342,6 +360,7 @@ mod tests {
         assert!(camera.jump.is_none());
     }
 
+    /// Check that mouse look has correct direction and clamps pitch.
     #[test]
     fn mouse_look_has_correct_direction_and_clamps_pitch() {
         let mut camera = Camera::default();
@@ -353,6 +372,7 @@ mod tests {
         assert!(camera.view().is_finite());
     }
 
+    /// Check that walking keeps height and flying follows pitch.
     #[test]
     fn walking_keeps_height_and_flying_follows_pitch() {
         let mut camera = Camera {
@@ -370,6 +390,7 @@ mod tests {
         assert!(((camera.position - start).length() - 1.5).abs() < 1e-6);
     }
 
+    /// Check that rigid view is inverse pose and movement uses elapsed time.
     #[test]
     fn rigid_view_is_inverse_pose_and_movement_uses_elapsed_time() {
         let mut camera = Camera {
@@ -391,6 +412,7 @@ mod tests {
         assert!((camera.view() * pose).abs_diff_eq(Mat4::IDENTITY, 1e-5));
     }
 
+    /// Check that perspective uses radians resize aspect and vulkan depth.
     #[test]
     fn perspective_uses_radians_resize_aspect_and_vulkan_depth() {
         let projection = Projection::Perspective {
@@ -414,6 +436,7 @@ mod tests {
         );
     }
 
+    /// Check that orbit preserves distance limit and finite view.
     #[test]
     fn orbit_preserves_distance_limit_and_finite_view() {
         let mut camera = Camera::default();
@@ -423,6 +446,7 @@ mod tests {
         assert!(camera.view_projection(1.0).is_finite());
     }
 
+    /// Check that gltf infinite and orthographic projections are imported.
     #[test]
     fn gltf_infinite_and_orthographic_projections_are_imported() {
         let gltf = gltf::Gltf::from_slice(br#"{
@@ -445,6 +469,7 @@ mod tests {
         assert!(corner.abs_diff_eq(Vec3::ONE, 1e-5));
     }
 
+    /// Check that invalid camera transform is rejected.
     #[test]
     fn invalid_camera_transform_is_rejected() {
         let camera = Camera::default();

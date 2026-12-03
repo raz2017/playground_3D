@@ -1,6 +1,10 @@
 //! Own the lesson's scene buffers, texture array, and per-frame draw data.
 //! Uploads finish before their staging resources are released. Host writes are
 //! flushed for non-coherent memory; frame data is rewritten only after its wait.
+//! `vk-mem` wraps Vulkan Memory Allocator (VMA): it chooses memory types and
+//! manages allocations, while ash provides the Vulkan handles and commands.
+//! `bytemuck` exposes plain Rust records as bytes without serializing them; the
+//! matching shader layouts and GPU synchronization remain our responsibility.
 use super::{Context, FRAMES_IN_FLIGHT, Result, image_range};
 use crate::{camera::Camera, resources::Scene};
 use ash::{Device, vk};
@@ -31,6 +35,9 @@ impl Buffer {
         let info = vk::BufferCreateInfo::default()
             .size(size.max(4) as u64)
             .usage(usage);
+        // VMA uses these preferences and flags to select a compatible memory
+        // type. Host-visible staging data can be mapped; static data prefers
+        // device memory and is populated by a recorded GPU copy.
         let allocation_info = vk_mem::AllocationCreateInfo {
             usage: if host {
                 vk_mem::MemoryUsage::AutoPreferHost
@@ -123,6 +130,7 @@ impl Buffer {
 }
 
 impl Drop for Buffer {
+    /// Release the Vulkan buffer and its associated VMA allocation after GPU use has finished.
     fn drop(&mut self) {
         unsafe {
             self.allocator
@@ -142,6 +150,7 @@ struct TextureImage {
 }
 
 impl TextureImage {
+    /// Create a sampled GPU image and record the staging copy and layout transitions needed before shader reads.
     fn upload(
         context: &Context,
         upload: &mut Upload,
@@ -257,6 +266,7 @@ impl TextureImage {
 }
 
 impl Drop for TextureImage {
+    /// Destroy the image view before freeing the image and its VMA allocation.
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_image_view(self.view, None);
@@ -276,6 +286,7 @@ struct Upload {
 }
 
 impl Upload {
+    /// Begin a one-time command buffer for batching startup transfers on the graphics queue.
     fn new(context: &Context) -> Result<Self> {
         let device = context.device().clone();
         let pool = unsafe {
@@ -308,6 +319,7 @@ impl Upload {
         Ok(upload)
     }
 
+    /// Make transfer writes visible to later GPU reads, submit the batch, and wait before releasing staging memory.
     fn finish(&self, context: &Context) -> Result<()> {
         unsafe {
             // Buffer copies must become visible to vertex pulling and index fetch.
@@ -341,6 +353,7 @@ impl Upload {
 }
 
 impl Drop for Upload {
+    /// Destroy the temporary command pool; its command buffer is freed with it.
     fn drop(&mut self) {
         unsafe {
             // Also covers an error after submission: staging memory stays alive until idle.
@@ -389,6 +402,7 @@ pub(super) struct SceneGpu {
 }
 
 impl SceneGpu {
+    /// Upload static scene data, create texture descriptors, and allocate frame-local data used by draws.
     pub fn new(context: &Context, scene: Scene) -> Result<Self> {
         let count = u32::try_from(scene.draws(glam::Mat4::IDENTITY)?.0.len())?;
         let props = unsafe {
@@ -463,6 +477,7 @@ impl SceneGpu {
         Ok(gpu)
     }
 
+    /// Record an upload for each CPU image; staging buffers stay alive until the upload finishes.
     fn upload_images(&mut self, context: &Context, upload: &mut Upload) -> Result<()> {
         for source in &self.scene.images {
             self.images
@@ -471,6 +486,7 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Create Vulkan samplers that control texture filtering and addressing.
     fn create_samplers(&mut self) -> Result<()> {
         for texture in &self.scene.textures {
             let sampler = unsafe {
@@ -491,6 +507,7 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Create the descriptor layout, pool, and set used by the shader texture array.
     fn create_descriptor_sets(&mut self, texture_count: u32) -> Result<()> {
         unsafe {
             // One descriptor set exposes all textures at binding 0. A descriptor
@@ -533,6 +550,7 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Connect image views and samplers to descriptor array entries that fragment shaders can index.
     fn update_texture_descriptors(&self) {
         unsafe {
             let infos: Vec<_> = self
@@ -558,6 +576,7 @@ impl SceneGpu {
         }
     }
 
+    /// Allocate per-frame CPU-writable buffers for draw commands, render items, and lights.
     fn create_resource_buffers(&mut self, context: &Context, count: u32) -> Result<()> {
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -672,6 +691,7 @@ impl SceneGpu {
 }
 
 impl Drop for SceneGpu {
+    /// Release scene-owned Vulkan descriptor and sampler objects after the renderer has waited for GPU work.
     fn drop(&mut self) {
         unsafe {
             // Renderer normally waits first; this also covers initialization failures.

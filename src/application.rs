@@ -1,7 +1,7 @@
 //! # Program workflow
 //!
 //! This application is an interactive Vulkan viewer for glTF scenes. This file
-//! coordinates the application: `scene` loads the model, `camera` controls the
+//! coordinates the application: `nodeworld` loads the model, `camera` controls the
 //! viewpoint, `renderer` draws it, and `diagnostics` tracks frame timing.
 //!
 //! ## 1. Start and choose the configuration
@@ -135,6 +135,7 @@ struct Application {
 }
 
 impl Application {
+    /// Import the CPU scene and select its initial camera before creating GPU resources.
     fn load_data(model: &std::path::Path, orbit: bool) -> Result<(Scene, crate::camera::Camera)> {
         let scene = Scene::load_gltf(model)?;
         let mut camera = scene.initial_camera()?;
@@ -144,10 +145,13 @@ impl Application {
         Ok((scene, camera))
     }
 
+    /// Create SDL, the window, and the renderer; the renderer uploads the imported scene to the GPU.
     fn initialize(model: &std::path::Path, validation: bool, orbit: bool) -> Result<Self> {
         // SDL handles the operating system's window and input events. The builder
         // configures a Vulkan-capable window; build() creates the actual window.
         let (scene, camera) = Self::load_data(model, orbit)?;
+        // SDL is a cross-platform library: it hides operating-system differences
+        // in windows and input. Its context must outlive the window and event pump.
         let sdl = sdl3::init()?;
         let video = sdl.video()?;
         let window = video
@@ -173,6 +177,7 @@ impl Application {
         })
     }
 
+    /// Process window and input events, update the camera, and ask the renderer to submit frames until exit.
     fn run(self, smoke: bool, limit: Option<u64>) -> Result<()> {
         // Locals drop in reverse binding order on every early return.
         let Self {
@@ -183,6 +188,7 @@ impl Application {
         } = self;
         let mouse = sdl.mouse();
         let mut capture_mouse = true;
+        // The event pump collects SDL window and input events for the loop below.
         let mut events = sdl.event_pump()?;
         let started = Instant::now();
         let mut ticks = 0;
@@ -194,6 +200,8 @@ impl Application {
         // loop. `match` chooses a branch by the event's enum variant; `_` ignores others.
         'running: loop {
             let mut mouse_delta = glam::Vec2::ZERO;
+            // Events report changes (for example, a key press or window resize).
+            // Held movement keys are queried separately through keyboard_state.
             for event in events.poll_iter() {
                 match event {
                     Event::Quit { .. }
@@ -381,6 +389,7 @@ impl Application {
         Self::shutdown(renderer)
     }
 
+    /// Drop the renderer while the window still exists, then report any validation errors raised during cleanup.
     fn shutdown(renderer: Renderer) -> Result<()> {
         // Count validation messages emitted during teardown too.
         drop(renderer);

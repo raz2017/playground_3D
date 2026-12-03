@@ -4,16 +4,22 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Safe plain-data-to-bytes conversion for the Rust structs shared with shaders.
+# Cargo downloads these crates and builds their dependencies. Features enable
+# optional crate capabilities; they are not switches for Vulkan GPU features.
+# bytemuck derives checked plain-data traits so GPU records can be viewed as bytes.
 bytemuck = { version = "1.25", features = ["derive"] }
-# Vulkan API bindings; VMA handles allocation/suballocation of Vulkan memory.
+# ash exposes Vulkan API calls and handles. vk-mem wraps Vulkan Memory Allocator,
+# which selects memory types and manages allocations for buffers and images.
 ash = "0.38"
 vk-mem = "0.5"
-# Compile the embedded GLSL shaders to SPIR-V when the application starts.
+# shaderc compiles GLSL to Vulkan SPIR-V at startup (and on shader reload).
+# Static linking is preferred for its native compiler library.
 shaderc = { version = "0.10", features = ["prefer-static-linking"] }
-# Window creation, keyboard/events, and platform-specific Vulkan surfaces.
+# SDL supplies a window, input events and a platform-specific Vulkan surface.
+# Its features build SDL from source and enable integration with ash handles.
 sdl3 = { version = "0.20", features = ["build-from-source-static", "ash"] }
-# Import glTF assets; glam supplies vector and matrix math.
+# gltf reads scene assets; its feature enables the punctual lights extension.
+# glam provides vectors, matrices and quaternions for transforms and the camera.
 gltf = { version = "1.4", features = ["KHR_lights_punctual"] }
 glam = "0.30"
 

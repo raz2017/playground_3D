@@ -1,0 +1,13 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "cargo build hello_rust",
+            "type": "process",
+            "command": "cargo",
+            "args": ["build", "--bin", "hello_rust"],
+            "problemMatcher": ["$rustc"],
+            "group": "build"
+        }
+    ]
+}

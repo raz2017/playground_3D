@@ -31,6 +31,7 @@ for normal, positions in faces:
 data = bytearray()
 views = []
 accessors = []
+# Pack a glTF attribute into aligned buffer bytes and return its accessor index.
 def attribute(values, fmt, shape, component=5126, **extra):
     # A bufferView selects bytes; an accessor describes their numeric type/shape.
     # glTF data is little-endian, and each attribute starts at a 4-byte boundary.
@@ -50,6 +51,7 @@ uv = attribute(uvs, '2f', 'VEC2')
 idx_a = attribute(indices[:18], 'H', 'SCALAR', 5123)
 idx_b = attribute(indices[18:], 'H', 'SCALAR', 5123)
 
+# Build a PNG chunk with its length and CRC.
 def chunk(kind, payload):
     # PNG chunks store a big-endian length, type, payload, and CRC checksum.
     return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))

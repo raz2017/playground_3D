@@ -1,4 +1,8 @@
 //! Rust port of constref's modern-vulkan lesson_03.
+//! `ash` is a thin Rust interface to Vulkan: it builds Vulkan structures and
+//! calls the driver, but handles still need explicit destruction and correct
+//! synchronization. `vk-mem` helps manage allocations; `shaderc` translates
+//! the GLSL source into SPIR-V that Vulkan can use to create shader modules.
 //! Vulkan calls live in explicit unsafe blocks; resource ownership stays in structs.
 //!
 //! Vulkan setup follows this order: loader -> instance -> surface -> physical GPU
@@ -143,6 +147,8 @@ impl Context {
         Ok(context)
     }
 
+    /// Load the Vulkan entry points and create an instance with SDL surface extensions.
+    /// Optionally enable validation and synchronization diagnostics before any device is created.
     fn create_vulkan_instance(window: &Window, validation: bool) -> Result<(Entry, Instance)> {
         unsafe {
             let entry = Entry::load()?;
@@ -199,6 +205,7 @@ impl Context {
         }
     }
 
+    /// Create the platform-specific surface connecting the SDL window to Vulkan presentation.
     fn create_surface(&mut self, window: &Window) -> Result<()> {
         self.surface = unsafe { window.vulkan_create_surface(self.instance.handle())? };
         Ok(())
@@ -303,6 +310,7 @@ impl Context {
         }
     }
 
+    /// Create a logical device and graphics/presentation queue, enabling the features checked during GPU selection.
     fn create_device(&mut self) -> Result<()> {
         unsafe {
             let priorities = [1.0];
@@ -339,6 +347,7 @@ impl Context {
         }
     }
 
+    /// Create the Vulkan Memory Allocator, which selects and manages memory for buffers and images.
     fn initialize_vma(&mut self) -> Result<()> {
         unsafe {
             let mut allocator_info =
@@ -647,6 +656,8 @@ impl Renderer {
         }
         Ok(renderer)
     }
+    /// Create the timeline semaphore that tracks completed GPU submissions.
+    /// Per-frame binary acquire semaphores are created with the command buffers.
     fn create_sync_resources(&mut self) -> Result<()> {
         unsafe {
             let device = self.context.device();
@@ -661,6 +672,7 @@ impl Renderer {
         Ok(())
     }
 
+    /// Describe the descriptor set and push constant interfaces shared by the shaders and graphics pipeline.
     fn create_pipeline_layout(&mut self) -> Result<()> {
         unsafe {
             let device = self.context.device();
@@ -680,6 +692,7 @@ impl Renderer {
         Ok(())
     }
 
+    /// Allocate a command pool and primary command buffer for each frame slot; pools can be reset after the slot finishes.
     fn create_command_buffers(&mut self) -> Result<()> {
         unsafe {
             let device = self.context.device();
@@ -765,6 +778,9 @@ impl Renderer {
         name: &str,
         kind: shaderc::ShaderKind,
     ) -> Result<vk::ShaderModule> {
+        // GLSL is human-readable shader source; SPIR-V is the binary instruction
+        // format consumed by Vulkan. shaderc reports compilation errors here,
+        // before we ask the driver to create a shader module.
         let compiler = shaderc::Compiler::new()?;
         let mut options = shaderc::CompileOptions::new()?;
         options.set_target_env(
@@ -796,6 +812,7 @@ impl Renderer {
         )
     }
 
+    /// Compile both shader stages into temporary Vulkan modules, cleaning up if the second stage fails.
     fn create_shaders(
         &self,
         vertex_source: &str,
@@ -819,6 +836,7 @@ impl Renderer {
         Ok((vertex, fragment))
     }
 
+    /// Build a graphics pipeline from shader source and attachment format; the pipeline fixes rendering state used by draws.
     fn create_pipeline_sources(
         &self,
         format: vk::Format,
@@ -897,12 +915,6 @@ impl Renderer {
         }
     }
 
-    /// Draw and present one frame: wait for a reusable frame slot, acquire an image,
-    /// record transitions and drawing commands, submit them, then request presentation.
-    /// Recording commands does not execute them; queue_submit2 schedules GPU work.
-    /// The acquire semaphore protects the image, the presentation semaphore orders
-    /// display after rendering, and the timeline protects reuse of frame resources.
-    /// Ok(()) may also mean no frame was submitted, such as during a surface resize.
     /// Compile new sources before replacing the in-use pipeline, preserving the
     /// previous pipeline if either compilation or pipeline creation fails.
     pub fn reload_shaders(&mut self) -> Result<()> {
@@ -919,12 +931,19 @@ impl Renderer {
         Ok(())
     }
 
+    /// Toggle the camera-attached light used when building the next frame.
     pub fn toggle_flashlight(&mut self) {
         if let Some(scene) = &mut self.scene {
             scene.flashlight_on = !scene.flashlight_on;
         }
     }
 
+    /// Draw and present one frame: wait for a reusable frame slot, acquire an image,
+    /// record transitions and drawing commands, submit them, then request presentation.
+    /// Recording commands does not execute them; queue_submit2 schedules GPU work.
+    /// The acquire semaphore protects the image, the presentation semaphore orders
+    /// display after rendering, and the timeline protects reuse of frame resources.
+    /// Ok(()) may also mean no frame was submitted, such as during a surface resize.
     pub fn render(
         &mut self,
         width: u32,

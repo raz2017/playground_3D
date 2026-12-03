@@ -1,4 +1,7 @@
 //! CPU scene resources and scalar-layout GPU records.
+//! The `gltf` importer fills these ordinary Rust values; `scene_gpu` uploads
+//! them. `bytemuck` checks that types marked Pod can safely be viewed as bytes,
+//! but it cannot check that Rust fields agree with the GLSL shader declarations.
 use crate::nodeworld::Node;
 use bytemuck::{Pod, Zeroable};
 
