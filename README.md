@@ -1,22 +1,21 @@
-# Modern Vulkan lesson 04 in Rust
+# Modern Vulkan, in Rust
 
-A Rust port of [modern-vulkan lesson 04](https://github.com/nickenchev/modern-vulkan/tree/lesson_04), with glTF punctual lights, roughness textures, specular lighting, tone mapping, and an interactive camera.
+This is a Rust port of [modern-vulkan lesson 04](https://github.com/nickenchev/modern-vulkan/tree/lesson_04). It loads glTF scenes and renders them with Vulkan, including punctual lights, roughness textures, specular highlights, and tone mapping. You can walk or fly around a scene, or switch to an orbit camera.
 
-The lesson 01 checkpoint is tagged `vulkan-triangle-baseline`.
-The lesson 02 renderer with learning comments is commit `53a63cd`.
+The earlier checkpoints are still here: lesson 01 is tagged `vulkan-triangle-baseline`, and the lesson 02 renderer with learning comments is commit `53a63cd`.
 
-## Quick start (Windows)
+## Getting started on Windows
 
-Run these commands from the repository root in PowerShell. Set up the prerequisites below before the first build.
+Install the prerequisites below, then run these commands from the repository root in PowerShell:
 
 ```powershell
 cargo run -- --help
 cargo run
 ```
 
-The viewer opens a resizable 1920 x 1080 window with the bundled modular demo and its imported camera. The mouse is captured immediately: press **Tab** to release it or **Escape** to quit. **F12** shows FPS diagnostics, which are hidden initially.
+The viewer opens the bundled scene in a resizable 1920 x 1080 window. The mouse is captured right away; press **Tab** to release it or **Escape** to quit. Press **F12** to show the FPS counter.
 
-Cargo builds SDL3 from source on the first run, so the initial build can take longer. Shaders are embedded in the executable and compiled to SPIR-V at startup.
+The first build can take a while because Cargo builds SDL3 from source. Shaders are embedded in the executable and compiled to SPIR-V at startup.
 
 ### Prerequisites
 
@@ -26,7 +25,7 @@ Cargo builds SDL3 from source on the first run, so the initial build can take lo
 - The LunarG Vulkan SDK, with `VULKAN_SDK` pointing to its installation directory. The `shaderc` crate uses the SDK's static shader compiler library. Validation layers come from the SDK as well.
 - A GPU and driver supporting Vulkan 1.3 and the features listed below.
 
-Run from an x64 Visual Studio Developer PowerShell if native tools cannot be found. Check the tools and SDK environment with:
+If the native tools aren't found, try an x64 Visual Studio Developer PowerShell. You can check your setup with:
 
 ```powershell
 rustc --version
@@ -60,15 +59,15 @@ The renderer requires dynamic rendering, synchronization2, timeline semaphores, 
 
 Walking stays at the current height; jumping returns to the takeoff height. Flying follows the look direction. Movement is 3 scene units per second; mouse sensitivity is 0.2 degrees per relative pixel. Input pauses when the window loses focus.
 
-## Load a scene
+## Loading another scene
 
-Load an external `.gltf` or `.glb` with `--model`. Keep a `.gltf` file with all of its referenced buffers and images. Relative model paths are resolved from the current working directory.
+Use `--model` to open a `.gltf` or `.glb` file. For `.gltf` files, keep the referenced buffers and images in their expected locations. Relative paths are resolved from the current working directory.
 
 ```powershell
 cargo run -- --model "D:/glTF-Sample-Models/2.0/Sponza/glTF/Sponza.gltf"
 ```
 
-The original two-cube demo is useful for a small, self-contained scene:
+There's also a small, self-contained two-cube scene in the repo:
 
 ```powershell
 cargo run -- --model assets/demo.gltf
@@ -112,9 +111,9 @@ cargo run -- --no-validation
 | External model is out of view | The viewer does not automatically frame assets. Check the scene camera and scale; orbit mode targets the origin. |
 | Mouse is locked to the window | Press Tab to release it. |
 
-## Code map
+## Finding your way around
 
-The Rust modules follow the upstream `main`, `application`, `nodeworld`, `resources`, `utils`, and `shaders` structure. Rust-specific camera, diagnostics, and Vulkan renderer modules remain separate. Third-party dependencies are managed by Cargo instead of the upstream `ext` directory.
+The Rust modules broadly follow the upstream project, with the camera, diagnostics, and Vulkan renderer split into their own modules. Cargo manages the third-party dependencies.
 
 | File | Responsibility |
 | --- | --- |
@@ -137,15 +136,7 @@ The Rust modules follow the upstream `main`, `application`, `nodeworld`, `resour
 
 Dependencies are `ash` (Vulkan bindings/loading), `sdl3` (windows/events/surfaces), `vk-mem` (VMA), `shaderc` (GLSL to SPIR-V), `gltf` (scene/buffer/image import), `glam` (matrix math), and `bytemuck` (initialized shader data as bytes).
 
-## Function structure
-
-The application follows the upstream lifecycle through `Application::initialize`, `load_data`, `run`, and `shutdown`. Scene import uses `load_gltf`, `load_images`, `load_samplers`, `load_materials`, `load_meshes`, `load_lights`, and `import_nodes`. Renderer setup separates synchronization, command buffers, graphics pipeline creation, descriptors, image uploads, and per-frame resource buffers.
-
-Vulkan initialization follows `create_vulkan_instance`, `create_surface`, `find_physical_device`, `create_device`, and `initialize_vma`. Shader creation and texture descriptor updates are also separate stages, and `import_node` handles each imported node. Device selection includes queue selection so it can validate presentation support for each candidate.
-
-The Rust version keeps Vulkan context and resource ownership in separate types. Their constructors and `Drop` implementations combine some upstream functions so partial initialization and error paths release resources safely. The glTF crate also imports and decodes source data before the individual loading stages.
-
-## Port decisions
+## Notes on the port
 
 - Ports the lesson 04 scene, punctual lights, material roughness, lighting and tone mapping. The updated scene is from upstream commit `df3474c99040d1ec8979be8c316de04969044632`.
 - Keeps camera math in its own Rust module, with comments explaining quaternion rotation and inverse view transforms. Initializes from the first camera in the active hierarchy, including parent transforms; static camera parents remain fixed during interactive movement. Like the lesson, yaw/pitch controls keep the horizon level and discard imported camera roll.
@@ -165,7 +156,7 @@ The Rust version keeps Vulkan context and resource ownership in separate types. 
 
 This is the lesson's static, opaque renderer: it does not implement full metallic/roughness PBR, normal maps, alpha blending/masking, double-sided materials, animation, skinning, or morph targets. Non-triangle primitives, skinning, morph targets, and base-color or metallic-roughness textures using UV sets other than TEXCOORD_0 are rejected with an error. Negative-scale transforms can reverse the fixed back-face winding.
 
-## Verification
+## Tests
 
 Run unit tests and lint checks from the repository root:
 
@@ -174,7 +165,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Smoke tests open a real window and require the Vulkan setup above; they are not headless tests. Let each run finish without closing its window:
+The smoke tests open a real window and need the Vulkan setup above. Let each run finish without closing its window:
 
 ```powershell
 cargo run -- --smoke-test
@@ -185,4 +176,4 @@ cargo run -- --model "path/to/model.glb" --smoke-test
 
 The smoke test renders at least 120 submitted frames, exercises mouse-look math and camera movement, toggles walk/fly, mouse capture and diagnostics, changes the window size twice, minimizes/restores it, and enters/exits fullscreen. It requires at least six swapchain creations and completion of the lifecycle sequence within 30 seconds. Validation errors, including those reported during shutdown, or an incomplete sequence cause a nonzero exit code. A successful run reports `Clean shutdown; validation errors: 0`; that message only confirms validation ran when validation was enabled. Combine `--smoke-test` with `--model` or `--orbit` as shown above. If you also pass `--frames`, use at least 120; a smaller limit cannot satisfy the smoke-test checks.
 
-Unit tests check the shader ABI, shared-mesh imports, material/texture selection, accumulated world/WVP transforms, cycle rejection, pixel conversion, imported camera parent transforms and selection, attached mesh movement, mouse-look direction/pitch limits, walk/fly motion, frame-rate independence, view inversion, and projection depth/aspect. The smoke test additionally validates GPU uploads, texture descriptors, indirect draws, and the fullscreen/resize/minimize window lifecycle.
+The unit tests cover scene import, shader data layouts, camera movement, and projection math. The smoke test also exercises GPU uploads, drawing, and window lifecycle changes.
