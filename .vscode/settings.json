@@ -1,4 +1,3 @@
-{
-    "dotnet.defaultSolution": "1.sln",
+﻿{
     "rust-analyzer.debug.engine": "ms-vscode.cpptools"
 }
