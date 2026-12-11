@@ -1,6 +1,8 @@
+//! CPU scene resources and scalar-layout GPU records.
 use crate::nodeworld::Node;
 use bytemuck::{Pod, Zeroable};
 
+// These three structs are copied directly into GPU buffers.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Vertex {
@@ -27,6 +29,7 @@ pub struct RenderItem {
     pub material: u32,
 }
 
+/// One indexed triangle batch. Offsets refer to the scene's shared geometry arrays.
 pub struct Primitive {
     pub first_index: u32,
     pub index_count: u32,
@@ -34,6 +37,7 @@ pub struct Primitive {
     pub material: u32,
 }
 
+/// An image plus sampling rules. Multiple textures can reuse one image.
 #[derive(Clone)]
 pub struct Texture {
     pub image: usize,
@@ -65,6 +69,8 @@ pub struct Light {
     pub outer: f32,
 }
 
+/// CPU-owned data, independent of Vulkan allocations. GPU upload borrows these
+/// arrays as bytes; meshes and nodes retain indices into the shared collections.
 pub struct Scene {
     pub lights: Vec<Light>,
     pub vertices: Vec<Vertex>,

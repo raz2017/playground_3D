@@ -1,3 +1,16 @@
+//! Vulkan rendering.
+//! `ash` is a thin Rust interface to Vulkan: it builds Vulkan structures and
+//! calls the driver, but handles still need explicit destruction and correct
+//! synchronization. `vk-mem` helps manage allocations; `shaderc` translates
+//! the GLSL source into SPIR-V that Vulkan can use to create shader modules.
+//! Vulkan calls live in explicit unsafe blocks; resource ownership stays in structs.
+//!
+//! Vulkan setup follows this order: loader -> instance -> surface -> physical GPU
+//! -> logical device/queue -> swapchain/pipeline -> recorded and submitted frames.
+//! Rust's ownership tells us who must clean up each resource. Ash's handle values
+//! do not automatically free Vulkan objects, so our Drop implementations do that.
+//! `unsafe` marks calls whose pointer/lifetime/synchronization rules we must uphold;
+//! it does not switch off Rust's usual type checking or error handling.
 use ash::{
     Device, Entry, Instance,
     ext::debug_utils,
@@ -18,16 +31,22 @@ mod scene_gpu;
 use crate::{camera::Camera, resources::Scene};
 use scene_gpu::SceneGpu;
 
+/// A shared result type: success holds T, failure holds a heap-allocated error.
+/// `dyn Error` lets SDL, Vulkan, shader compilation, and parsing errors use one type.
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const API_VERSION: u32 = vk::API_VERSION_1_3;
 const FRAMES_IN_FLIGHT: usize = 2;
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
+/// Read the number of validation errors so the application can fail its smoke test.
+/// Vulkan can invoke its callback from different threads, so the counter is atomic.
+/// Relaxed ordering is enough: this counter does not synchronize other memory.
 pub fn validation_errors() -> usize {
     VALIDATION_ERRORS.load(Ordering::Relaxed)
 }
 
+/// Receive diagnostic messages from Vulkan's loader and validation layers.
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _types: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -38,6 +57,7 @@ unsafe extern "system" fn debug_callback(
         VALIDATION_ERRORS.fetch_add(1, Ordering::Relaxed);
     }
     if !data.is_null() {
+        // Vulkan supplies callback data and a null-terminated string for this call.
         let message = unsafe { (*data).p_message };
         if !message.is_null() {
             eprintln!(
@@ -49,6 +69,7 @@ unsafe extern "system" fn debug_callback(
     vk::FALSE
 }
 
+/// Describe which messages we want and which callback should receive them.
 fn debug_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
     vk::DebugUtilsMessengerCreateInfoEXT::default()
         .message_severity(
@@ -63,6 +84,7 @@ fn debug_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
         .pfn_user_callback(Some(debug_callback))
 }
 
+// Option fields let Drop clean up a partially initialized context as well.
 struct Context {
     _entry: Entry,
     instance: Instance,
@@ -78,6 +100,7 @@ struct Context {
 }
 
 impl Context {
+    /// Build the connection to Vulkan and choose a usable GPU.
     fn new(window: &Window, validation: bool) -> Result<Self> {
         VALIDATION_ERRORS.store(0, Ordering::Relaxed);
         let (entry, instance) = Self::create_vulkan_instance(window, validation)?;
@@ -110,6 +133,8 @@ impl Context {
         Ok(context)
     }
 
+    /// Load the Vulkan entry points and create an instance with SDL surface extensions.
+    /// Optionally enable validation and synchronization diagnostics before any device is created.
     fn create_vulkan_instance(window: &Window, validation: bool) -> Result<(Entry, Instance)> {
         unsafe {
             let entry = Entry::load()?;
@@ -120,6 +145,9 @@ impl Context {
             {
                 return Err("Vulkan 1.3 or newer is required".into());
             }
+            // SDL supplies the platform-specific extensions needed for its surface.
+            // CString owns C-compatible strings. Keep these alive while passing
+            // their raw pointers to Vulkan; a pointer does not own its string.
             let mut extensions: Vec<CString> = window
                 .vulkan_instance_extensions()?
                 .into_iter()
@@ -143,6 +171,8 @@ impl Context {
             let app_info = vk::ApplicationInfo::default()
                 .application_name(c"Modern Vulkan - Rust")
                 .api_version(API_VERSION);
+            // Validation checks API usage; synchronization validation additionally
+            // looks for conflicting GPU accesses without the required dependencies.
             let enabled = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
             let mut validation_info =
                 vk::ValidationFeaturesEXT::default().enabled_validation_features(&enabled);
@@ -161,13 +191,18 @@ impl Context {
         }
     }
 
+    /// Create the platform-specific surface connecting the SDL window to Vulkan presentation.
     fn create_surface(&mut self, window: &Window) -> Result<()> {
         self.surface = unsafe { window.vulkan_create_surface(self.instance.handle())? };
         Ok(())
     }
 
+    // Queue selection remains part of device selection: a GPU is usable only if
+    // one queue supports both graphics and presentation to this surface.
     fn find_physical_device(&self) -> Result<(vk::PhysicalDevice, u32)> {
         unsafe {
+            // Hardware support must be queried before requesting features. Prefer
+            // a discrete GPU, but only among GPUs that pass every required check.
             let mut candidates = Vec::new();
             for physical in self.instance.enumerate_physical_devices()? {
                 let props = self.instance.get_physical_device_properties(physical);
@@ -185,6 +220,8 @@ impl Context {
                 }
                 let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
+                // Vulkan extends structs through a linked `pNext` chain. Ash's
+                // push_next attaches these feature structs; the query fills them.
                 let mut features = vk::PhysicalDeviceFeatures2::default()
                     .push_next(&mut features12)
                     .push_next(&mut features13);
@@ -259,6 +296,7 @@ impl Context {
         }
     }
 
+    /// Create a logical device and graphics/presentation queue, enabling the features checked during GPU selection.
     fn create_device(&mut self) -> Result<()> {
         unsafe {
             let priorities = [1.0];
@@ -266,6 +304,8 @@ impl Context {
                 .queue_family_index(self.queue_family)
                 .queue_priorities(&priorities)];
             let device_extensions = [swapchain::NAME.as_ptr()];
+            // Querying support above does not enable features. Request them again
+            // here when creating the logical device we will submit commands to.
             let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
                 .timeline_semaphore(true)
                 .buffer_device_address(true)
@@ -293,6 +333,7 @@ impl Context {
         }
     }
 
+    /// Create the Vulkan Memory Allocator, which selects and manages memory for buffers and images.
     fn initialize_vma(&mut self) -> Result<()> {
         unsafe {
             let mut allocator_info =
@@ -303,16 +344,24 @@ impl Context {
             Ok(())
         }
     }
+    /// Borrow the initialized logical device without moving it out of Context.
+    /// as_ref turns Option<Device> into Option<&Device>. expect documents the
+    /// internal invariant that callers only use this helper after device creation.
     fn device(&self) -> &Device {
         self.device.as_ref().expect("device initialized")
     }
+    /// Borrow the shared VMA allocator. VMA chooses and manages GPU memory blocks.
+    /// Arc keeps one allocator alive while Context and swapchain resources share
+    /// ownership; cloning an Arc increases a reference count, not the GPU allocation.
     fn allocator(&self) -> &Arc<vk_mem::Allocator> {
         self.allocator.as_ref().expect("allocator initialized")
     }
 }
 
 impl Drop for Context {
+    /// Finish cleanup after the renderer has released its device resources.
     fn drop(&mut self) {
+        // Renderer has already destroyed all device children.
         unsafe {
             self.allocator.take();
             if let Some(device) = self.device.take() {
@@ -330,6 +379,8 @@ impl Drop for Context {
 }
 
 #[derive(Default)]
+// A frame slot is reusable CPU/GPU work storage, not a swapchain image index.
+// completed_value tracks its last submission on the shared timeline semaphore.
 struct Frame {
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
@@ -356,6 +407,9 @@ struct SwapchainResources {
     depths: Vec<DepthImage>,
 }
 
+/// Select the part of an image that an image view or layout barrier refers to.
+/// `aspect` chooses color or depth. This example uses mip level 0 and array layer
+/// 0 only, with a count of one each; no mipmaps or layered textures are needed.
 fn image_range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(aspect)
@@ -364,11 +418,15 @@ fn image_range(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
 }
 
 impl SwapchainResources {
+    /// Create the window's presentable images and the resources sized to match them.
     fn new(context: &Context, width: u32, height: u32) -> Result<Option<Self>> {
+        // The caller waits for device idle before replacing old swapchain resources.
         unsafe {
             let caps = context
                 .surface_api
                 .get_physical_device_surface_capabilities(context.physical, context.surface)?;
+            // Some platforms dictate an exact pixel size. u32::MAX is Vulkan's
+            // sentinel for "application chooses"; clamp that choice to valid limits.
             let extent = if caps.current_extent.width != u32::MAX {
                 caps.current_extent
             } else {
@@ -416,6 +474,8 @@ impl SwapchainResources {
             .find(|alpha| caps.supported_composite_alpha.contains(*alpha))
             .ok_or("No supported composite alpha mode")?;
             let api = swapchain::Device::new(&context.instance, context.device());
+            // FIFO presents queued images in order at display refresh time.
+            // EXCLUSIVE is sufficient because one queue family draws and presents.
             let create = vk::SwapchainCreateInfoKHR::default()
                 .surface(context.surface)
                 .min_image_count(count)
@@ -452,12 +512,15 @@ impl SwapchainResources {
                 resources
                     .views
                     .push(resources.device.create_image_view(&create, None)?);
+                // Presentation semaphores belong to images, not frames: reacquiring
+                // that image proves the previous presentation consumed its wait.
                 resources.presented.push(
                     resources
                         .device
                         .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
                 );
             }
+            // Separate depth images avoid overlapping writes by in-flight frames.
             for _ in 0..FRAMES_IN_FLIGHT {
                 let image_info = vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
@@ -500,6 +563,7 @@ impl SwapchainResources {
 }
 
 impl Drop for SwapchainResources {
+    /// Release all resources owned by this swapchain, also after partial creation.
     fn drop(&mut self) {
         unsafe {
             for depth in &mut self.depths {
@@ -535,6 +599,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Prepare everything needed to draw: Context, synchronization, command buffers, the scene, pipeline layout, and first swapchain and graphics pipeline.
     pub fn new(window: &Window, validation: bool, scene: Scene) -> Result<Self> {
         let context = Context::new(window, validation)?;
         let mut renderer = Self {
@@ -560,6 +625,8 @@ impl Renderer {
         }
         Ok(renderer)
     }
+    /// Create the timeline semaphore that tracks completed GPU submissions.
+    /// Per-frame binary acquire semaphores are created with the command buffers.
     fn create_sync_resources(&mut self) -> Result<()> {
         unsafe {
             let device = self.context.device();
@@ -574,9 +641,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// Describe the descriptor set and push constant interfaces shared by the shaders and graphics pipeline.
     fn create_pipeline_layout(&mut self) -> Result<()> {
         unsafe {
             let device = self.context.device();
+            // A pipeline layout describes shader resource bindings and push constants.
+            // Both shader stages share buffer addresses, camera position, and light counts.
             let layouts = [self.scene.as_ref().unwrap().layout];
             let constants = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
@@ -591,6 +661,7 @@ impl Renderer {
         Ok(())
     }
 
+    /// Allocate a command pool and primary command buffer for each frame slot; pools can be reset after the slot finishes.
     fn create_command_buffers(&mut self) -> Result<()> {
         unsafe {
             let device = self.context.device();
@@ -615,20 +686,30 @@ impl Renderer {
         Ok(())
     }
 
+    /// Mark the swapchain for replacement on the next render call.
+    /// `&mut self` is an exclusive mutable borrow: this method changes the renderer.
+    /// Deferring the work lets the event loop report size changes cheaply.
     pub fn request_resize(&mut self) {
         self.resize = true;
     }
+    /// Read how many frames were successfully submitted to the GPU queue.
+    /// `&self` borrows the renderer without changing it; submission does not mean
+    /// the GPU has finished yet. The timeline semaphore tells us about completion.
     pub fn submitted_frames(&self) -> u64 {
         self.submitted
     }
+    /// Read the number of successful swapchain creations, including the initial one.
+    /// The smoke test uses this to check that resize/restore triggered replacements.
     pub fn swapchain_creations(&self) -> u64 {
         self.recreations
     }
 
+    /// Replace images that no longer match the window's size or surface state.
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<()> {
         unsafe {
             self.context.device().device_wait_idle()?;
         }
+        // Keep timeline values intact across resizes; release surface resources first.
         self.swapchain.take();
         self.swapchain = SwapchainResources::new(&self.context, width, height)?;
         if let Some(swapchain) = &self.swapchain {
@@ -651,12 +732,16 @@ impl Renderer {
         Ok(())
     }
 
+    /// Compile borrowed GLSL text (`&str`) into SPIR-V words with shaderc, then wrap those words in a Vulkan shader module for graphics pipeline creation.
     fn create_shader_module(
         &self,
         source: &str,
         name: &str,
         kind: shaderc::ShaderKind,
     ) -> Result<vk::ShaderModule> {
+        // GLSL is human-readable shader source; SPIR-V is the binary instruction
+        // format consumed by Vulkan. shaderc reports compilation errors here,
+        // before we ask the driver to create a shader module.
         let compiler = shaderc::Compiler::new()?;
         let mut options = shaderc::CompileOptions::new()?;
         options.set_target_env(
@@ -674,6 +759,7 @@ impl Renderer {
         }
     }
 
+    /// Assemble the shaders and fixed rendering rules into a graphics pipeline.
     fn create_graphics_pipeline(&self, format: vk::Format) -> Result<vk::Pipeline> {
         self.create_pipeline_sources(
             format,
@@ -682,6 +768,7 @@ impl Renderer {
         )
     }
 
+    /// Compile both shader stages into temporary Vulkan modules, cleaning up if the second stage fails.
     fn create_shaders(
         &self,
         vertex_source: &str,
@@ -705,6 +792,7 @@ impl Renderer {
         Ok((vertex, fragment))
     }
 
+    /// Build a graphics pipeline from shader source and attachment format; the pipeline fixes rendering state used by draws.
     fn create_pipeline_sources(
         &self,
         format: vk::Format,
@@ -724,6 +812,7 @@ impl Renderer {
                     .module(fragment)
                     .name(c"main"),
             ];
+            // Vertex pulling: gl_VertexIndex addresses vertices in a storage buffer.
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -737,6 +826,7 @@ impl Renderer {
                 .line_width(1.0);
             let samples = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            // Smaller depth values win; clear to the far plane at 1.0.
             let depth = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(true)
@@ -745,6 +835,8 @@ impl Renderer {
                 .blend_enable(false)
                 .color_write_mask(vk::ColorComponentFlags::RGBA)];
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+            // Supply viewport/scissor during command recording rather than baking
+            // pixel dimensions into this pipeline; resizing can then reuse it.
             let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
             let formats = [format];
@@ -779,6 +871,8 @@ impl Renderer {
         }
     }
 
+    /// Compile new sources before replacing the in-use pipeline, preserving the
+    /// previous pipeline if either compilation or pipeline creation fails.
     pub fn reload_shaders(&mut self) -> Result<()> {
         let (vertex, fragment) = crate::utils::read_shader_sources()?;
         let pipeline = self.create_pipeline_sources(self.pipeline_format, &vertex, &fragment)?;
@@ -793,12 +887,14 @@ impl Renderer {
         Ok(())
     }
 
+    /// Toggle the camera-attached light used when building the next frame.
     pub fn toggle_flashlight(&mut self) {
         if let Some(scene) = &mut self.scene {
             scene.flashlight_on = !scene.flashlight_on;
         }
     }
 
+    /// Draw and present one frame: wait for a reusable frame slot, acquire an image, record transitions and drawing commands, submit them, then request presentation.
     pub fn render(
         &mut self,
         width: u32,
@@ -812,13 +908,20 @@ impl Renderer {
         if self.resize {
             self.recreate_swapchain(width, height)?;
         }
+        // `let ... else` extracts Some's value or returns early for None. Borrow
+        // the swapchain instead of moving ownership of it out of the renderer.
         let Some(swap) = &self.swapchain else {
             return Ok(());
         };
         let frame_index = self.submitted as usize % FRAMES_IN_FLIGHT;
         let frame = &mut self.frames[frame_index];
         let device = self.context.device();
+        // SAFETY: A frame slot is reused only after its timeline signal. Acquired
+        // images belong to this submission until presentation. Arrays live through
+        // calls; replacement and destruction wait for device work to complete.
         unsafe {
+            // Wait on the CPU until this frame slot's previous GPU submission is
+            // complete. Only then can we reset and overwrite its command buffer.
             if frame.completed_value != 0 {
                 let semaphores = [self.timeline];
                 let values = [frame.completed_value];
@@ -833,6 +936,8 @@ impl Renderer {
                 .as_mut()
                 .unwrap()
                 .prepare(frame_index, camera, swap.extent)?;
+            // Ask for an available swapchain image. The returned index identifies
+            // it; the binary semaphore tells GPU work when the image is ready to use.
             let (image_index, suboptimal) = match swap.api.acquire_next_image(
                 swap.handle,
                 u64::MAX,
@@ -846,6 +951,8 @@ impl Renderer {
                 }
                 Err(error) => return Err(error.into()),
             };
+            // Do not advance counters on a failed acquire: that would leave an
+            // unsignaled timeline value that later frames could wait for forever.
             self.resize |= suboptimal;
             device.reset_command_pool(frame.pool, vk::CommandPoolResetFlags::empty())?;
             let command = frame.command;
@@ -858,6 +965,7 @@ impl Renderer {
             let depth = &swap.depths[frame_index];
             let depth_stages = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                 | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+            // A layout describes how Vulkan may use an image; a barrier transitions that layout and orders memory accesses.
             let barriers = [
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
@@ -888,6 +996,8 @@ impl Renderer {
                 command,
                 &vk::DependencyInfo::default().image_memory_barriers(&barriers),
             );
+            // CLEAR initializes the background; STORE preserves color for presentation.
+            // Depth is cleared for comparisons but is not needed after this frame.
             let color = [vk::RenderingAttachmentInfo::default()
                 .image_view(swap.views[image_index as usize])
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -921,6 +1031,9 @@ impl Renderer {
                     .color_attachments(&color)
                     .depth_attachment(&depth_attach),
             );
+            // The viewport maps shader coordinates to pixels. The scissor clips
+            // drawing to a rectangle. Both cover the entire swapchain image here.
+            // Negative height flips Y while preserving the camera's upward Y axis.
             let viewport = vk::Viewport {
                 x: 0.0,
                 y: swap.extent.height as f32,
@@ -940,6 +1053,8 @@ impl Renderer {
                 crate::diagnostics::draw(device, command, swap.extent, label);
             }
             device.cmd_end_rendering(command);
+            // Finish color writes and transition into the layout required by the
+            // presentation system. No subsequent drawing stage reads this image here.
             let present_barrier = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
@@ -955,6 +1070,7 @@ impl Renderer {
                 &vk::DependencyInfo::default().image_memory_barriers(&present_barrier),
             );
             device.end_command_buffer(command)?;
+            // Submit waits for acquisition before color output and signals both presentation readiness and the new timeline value after all commands.
             let signal_value = self.submitted + 1;
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(frame.acquired)
@@ -979,6 +1095,8 @@ impl Renderer {
             let semaphores = [swap.presented[image_index as usize]];
             let handles = [swap.handle];
             let indices = [image_index];
+            // Presentation waits on the binary semaphore; it does not make the CPU
+            // wait for rendering. Handle surface changes here as well as at acquisition.
             let present = vk::PresentInfoKHR::default()
                 .wait_semaphores(&semaphores)
                 .swapchains(&handles)
@@ -994,6 +1112,7 @@ impl Renderer {
 }
 
 impl Drop for Renderer {
+    /// Stop GPU use of our resources, then destroy pipelines, swapchain, command pools, and semaphores.
     fn drop(&mut self) {
         unsafe {
             let device = self.context.device();

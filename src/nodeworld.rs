@@ -1,9 +1,12 @@
+//! glTF scene import and node hierarchy traversal.
 use crate::camera::{Camera, CameraAttachment, Projection};
 use crate::renderer::Result;
 use crate::resources::{Image, Light, Material, Primitive, RenderItem, Scene, Texture, Vertex};
 use glam::{Mat4, Vec3};
 use std::path::Path;
 
+/// A node places a mesh in the scene; several nodes can reference the same mesh.
+/// Store child indices rather than Rust references so the Vec can grow freely.
 pub struct Node {
     pub name: String,
     pub light: Option<usize>,
@@ -14,10 +17,15 @@ pub struct Node {
 }
 
 impl Scene {
+    /// Import glTF into the smaller, static scene format this renderer supports.
     pub fn load_gltf(path: &Path) -> Result<Self> {
         use ash::vk::{Filter, SamplerAddressMode};
+        // The document describes the scene, buffers contain mesh bytes, and
+        // images contain decoded pixels. The crate resolves supported asset data.
         let (document, buffers, images) = gltf::import(path)
             .map_err(|error| format!("Cannot load {}: {error}", path.display()))?;
+        // Reserve slot 0 for a white texture and default material. Imported image,
+        // texture, and material indices are shifted by one to keep this fallback.
         let mut scene = Self {
             lights: Vec::new(),
             vertices: Vec::new(),
@@ -65,6 +73,7 @@ impl Scene {
         Ok(scene)
     }
 
+    /// Convert decoded glTF images to RGBA bytes for later GPU texture upload.
     fn load_images(&mut self, images: Vec<gltf::image::Data>) -> Result<()> {
         for image in images {
             self.images.push(Image {
@@ -77,6 +86,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Translate glTF texture and sampler settings into the scene's texture records.
     fn load_samplers(&mut self, document: &gltf::Document) {
         use ash::vk::{Filter, SamplerAddressMode};
         let wrap = |mode| match mode {
@@ -107,6 +117,7 @@ impl Scene {
         }
     }
 
+    /// Import material factors and texture references, using fallback textures where needed.
     fn load_materials(&mut self, document: &gltf::Document) -> Result<()> {
         for material in document.materials() {
             let pbr = material.pbr_metallic_roughness();
@@ -122,6 +133,8 @@ impl Scene {
             {
                 return Err("Only TEXCOORD_0 metallic-roughness textures are supported".into());
             }
+            // The same glTF image may be used as both color and data. Upload a
+            // separate linear image for each metallic-roughness texture.
             let roughness_texture = if let Some(info) = pbr.metallic_roughness_texture() {
                 let mut texture = self.textures[info.texture().index() + 1].clone();
                 let mut image = self.images[texture.image].clone();
@@ -146,6 +159,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Pack mesh primitive attributes and indices into shared CPU arrays for GPU upload and indexed draws.
     fn load_meshes(
         &mut self,
         document: &gltf::Document,
@@ -160,12 +174,16 @@ impl Scene {
                 if primitive.morph_targets().next().is_some() {
                     return Err("Morph targets are not supported".into());
                 }
+                // The closure lends the reader the bytes of each requested buffer.
+                // The glTF reader handles accessor strides and component formats.
                 let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
                 let positions: Vec<_> = reader
                     .read_positions()
                     .ok_or("Mesh has no POSITION attribute")?
                     .collect();
                 let count = positions.len();
+                // map_or_else lazily chooses a fallback for None or converts Some.
+                // Unindexed triangles get sequential indices; all indices become u32.
                 let local_indices: Vec<u32> = reader.read_indices().map_or_else(
                     || (0..count as u32).collect(),
                     |indices| indices.into_u32().collect(),
@@ -177,6 +195,8 @@ impl Scene {
                 {
                     return Err("Invalid triangle indices or empty primitive".into());
                 }
+                // If normals are absent, accumulate each triangle's cross product
+                // at its vertices, then normalize. Larger faces contribute more.
                 let normals: Vec<_> = reader.read_normals().map_or_else(
                     || {
                         let mut normals = vec![Vec3::ZERO; count];
@@ -206,6 +226,9 @@ impl Scene {
                 if normals.len() != count || colors.len() != count || uvs.len() != count {
                     return Err("Vertex attribute counts differ".into());
                 }
+                // Keep indices local to this primitive. Vulkan adds vertex_offset
+                // when fetching a vertex from the combined scene vertex buffer.
+                // try_from reports overflow instead of silently truncating offsets.
                 primitives.push(Primitive {
                     first_index: u32::try_from(self.indices.len())?,
                     index_count: u32::try_from(local_indices.len())?,
@@ -228,6 +251,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Import supported glTF punctual lights into CPU scene records.
     fn load_lights(&mut self, document: &gltf::Document) {
         if let Some(lights) = document.lights() {
             for light in lights {
@@ -254,6 +278,7 @@ impl Scene {
         }
     }
 
+    /// Import the node hierarchy and retain the roots of the selected scene.
     fn import_nodes(&mut self, document: &gltf::Document) -> Result<()> {
         for node in document.nodes() {
             self.nodes.push(Self::import_node(node)?);
@@ -266,6 +291,7 @@ impl Scene {
         Ok(())
     }
 
+    /// Convert a glTF node's local transform and references into the renderer's scene representation.
     fn import_node(node: gltf::Node<'_>) -> Result<Node> {
         if node.skin().is_some() {
             return Err("Skinned meshes are not supported".into());
@@ -275,6 +301,8 @@ impl Scene {
             light: node.light().map(|light| light.index()),
             local: Mat4::from_cols_array_2d(&node.transform().matrix()),
             mesh: node.mesh().map(|mesh| mesh.index()),
+            // Option::map produces Option<Result<...>>; transpose turns it
+            // into Result<Option<...>>, letting ? propagate projection errors.
             camera: node
                 .camera()
                 .map(|camera| Projection::from_gltf(camera.projection()))
@@ -283,6 +311,9 @@ impl Scene {
         })
     }
 
+    /// Select the first camera reachable in the active scene, in document order.
+    /// Cameras in inactive scenes are ignored. The movable camera owns a world
+    /// pose initialized from the node; static mesh geometry remains shared.
     pub fn initial_camera(&self) -> Result<Camera> {
         let mut stack: Vec<_> = self
             .roots
@@ -307,9 +338,12 @@ impl Scene {
             }
             stack.extend(node.children.iter().rev().map(|&id| (id, world, depth + 1)));
         }
+        // Use the default camera at (0, 1, 0) when a model has no camera node.
         Ok(Camera::default())
     }
 
+    /// Convert the interactive world pose back to node-local space. Updating the
+    /// node lets normal scene traversal move camera children along with the camera.
     pub fn update_camera(&mut self, camera: &Camera) {
         if let Some(attachment) = &camera.attachment {
             self.nodes[attachment.node].local = attachment.parent_world.inverse()
@@ -318,6 +352,7 @@ impl Scene {
         }
     }
 
+    /// Collect lights in world space, including camera-attached lights.
     pub fn frame_lights(&self, time: f32, flashlight_on: bool) -> Result<Vec<Light>> {
         let mut result = Vec::new();
         let mut stack: Vec<_> = self
@@ -362,6 +397,7 @@ impl Scene {
             }
             stack.extend(node.children.iter().map(|&child| (child, world, depth + 1)));
         }
+        // Keep models without punctual lights usable.
         if result.is_empty() {
             result.push(Light {
                 kind: 0,
@@ -379,12 +415,16 @@ impl Scene {
         Ok(result)
     }
 
+    /// Build matching indirect commands and shader records for this camera.
+    /// This borrows the scene; the returned Vecs own the generated frame data.
     pub fn draws(
         &self,
         view_projection: Mat4,
     ) -> Result<(Vec<ash::vk::DrawIndexedIndirectCommand>, Vec<RenderItem>)> {
         let mut commands = Vec::new();
         let mut items = Vec::new();
+        // Iterative depth-first traversal: each entry carries its parent's world
+        // matrix and depth. A valid path cannot contain more nodes than the scene.
         let mut stack: Vec<_> = self
             .roots
             .iter()
@@ -395,12 +435,16 @@ impl Scene {
                 return Err("Cycle in glTF node hierarchy".into());
             }
             let node = &self.nodes[id];
+            // Column-vector math applies the local transform first, then parent.
             let world = parent * node.local;
+            // The vertex shader inverts world for normals; singular matrices fail.
             if !world.is_finite() || world.determinant().abs() < 1e-12 {
                 return Err("Node transform is non-finite or singular".into());
             }
             if let Some(mesh) = node.mesh {
                 for primitive in &self.meshes[mesh] {
+                    // first_instance becomes gl_InstanceIndex in the vertex shader,
+                    // linking this draw to items[items.len()] before it is appended.
                     commands.push(ash::vk::DrawIndexedIndirectCommand {
                         index_count: primitive.index_count,
                         instance_count: 1,
@@ -421,6 +465,7 @@ impl Scene {
     }
 }
 
+/// Convert imported pixels to the RGBA8 byte format used by texture uploads.
 fn rgba_pixels(image: &gltf::image::Data) -> Result<Vec<u8>> {
     use gltf::image::Format;
     let (channels, bytes) = match image.format {
@@ -446,6 +491,7 @@ fn rgba_pixels(image: &gltf::image::Data) -> Result<Vec<u8>> {
                 _ => (f32::from_ne_bytes(data.try_into()?).clamp(0.0, 1.0) * 255.0).round() as u8,
             };
         }
+        // glTF import expands grayscale PNGs, but handle one/two channels too.
         if channels <= 2 {
             let alpha = if channels == 2 { components[1] } else { 255 };
             components = [components[0], components[0], components[0], alpha];
@@ -462,6 +508,7 @@ fn rgba_pixels(image: &gltf::image::Data) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// Check that the scene imports lights and linear roughness textures.
     #[test]
     fn scene_imports_lights_and_linear_roughness_textures() {
         let mut scene = Scene::load_gltf(
@@ -496,8 +543,10 @@ mod tests {
         assert_eq!(size_of::<Light>(), 60);
     }
 
+    /// Check that shader scalar layout matches rust.
     #[test]
     fn shader_scalar_layout_matches_rust() {
+        // These strides are used by the upstream GLSL buffer-reference arrays.
         assert_eq!(size_of::<Vertex>(), 44);
         assert_eq!(size_of::<Material>(), 28);
         assert_eq!(size_of::<RenderItem>(), 132);
@@ -506,6 +555,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RenderItem, material), 128);
     }
 
+    /// Check that demo import preserves shared mesh materials and parent transforms.
     #[test]
     fn demo_import_preserves_shared_mesh_materials_and_parent_transforms() {
         let scene =
@@ -529,10 +579,12 @@ mod tests {
             assert!(Mat4::from_cols_array(&item.world).abs_diff_eq(expected_world, 1e-6));
             assert!(Mat4::from_cols_array(&item.wvp).abs_diff_eq(vp * expected_world, 1e-6));
         }
+        // Both nodes share geometry rather than duplicating the mesh's buffers.
         assert_eq!(commands[0].first_index, commands[2].first_index);
         assert_eq!(commands[1].vertex_offset, commands[3].vertex_offset);
     }
 
+    /// Check that cyclic hierarchy is rejected.
     #[test]
     fn cyclic_hierarchy_is_rejected() {
         let mut scene =
@@ -542,6 +594,7 @@ mod tests {
         assert!(scene.draws(Mat4::IDENTITY).is_err());
     }
 
+    /// Check that imports camera projection and parent transform.
     #[test]
     fn imports_camera_projection_and_parent_transform() {
         let scene =
@@ -567,11 +620,13 @@ mod tests {
         assert_eq!(camera.attachment.unwrap().node, 3);
     }
 
+    /// Check that camera selection ignores inactive nodes and uses fallback.
     #[test]
     fn camera_selection_ignores_inactive_nodes_and_uses_fallback() {
         let mut scene =
             Scene::load_gltf(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo.gltf"))
                 .unwrap();
+        // The camera still exists in nodes but is no longer in the active hierarchy.
         scene.nodes[0].children.retain(|&id| id != 3);
         let fallback = scene.initial_camera().unwrap();
         assert!(fallback.attachment.is_none());
@@ -581,6 +636,7 @@ mod tests {
         assert_eq!(scene.initial_camera().unwrap().attachment.unwrap().node, 1);
     }
 
+    /// Check that camera motion moves attached meshes in world space.
     #[test]
     fn camera_motion_moves_attached_meshes_in_world_space() {
         let mut scene =
@@ -595,6 +651,7 @@ mod tests {
         camera.position += delta;
         scene.update_camera(&camera);
         let after = scene.draws(Mat4::IDENTITY).unwrap().1;
+        // Stack traversal visits the camera's child before the other cube.
         for i in 0..2 {
             let old = Mat4::from_cols_array(&before[i].world).transform_point3(Vec3::ZERO);
             let new = Mat4::from_cols_array(&after[i].world).transform_point3(Vec3::ZERO);
@@ -603,6 +660,7 @@ mod tests {
         assert_eq!(before[2].world, after[2].world);
     }
 
+    /// Check that converts gray alpha and sixteen bit images.
     #[test]
     fn converts_gray_alpha_and_sixteen_bit_images() {
         let gray = gltf::image::Data {

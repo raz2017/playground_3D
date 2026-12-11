@@ -1,3 +1,4 @@
+//! Coordinates scene loading, input, rendering, and shutdown.
 
 use crate::renderer::{Renderer, Result, validation_errors};
 use sdl3::{
@@ -9,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use crate::{diagnostics, resources::Scene};
 
+/// Own the window and renderer, process input, and keep drawing until we exit.
 pub fn run() -> Result<()> {
+    // Collect command-line arguments into an owned, growable list of strings.
+    // skip(1) removes the executable name; |arg| is a closure (a small function).
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help") {
         println!(
@@ -18,6 +22,8 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let smoke = args.iter().any(|arg| arg == "--smoke-test");
+    // An Option represents a value that may be absent: Some(count) or None.
+    // `mut` lets us change these variables while parsing the remaining options.
     let mut limit = smoke.then_some(120_u64);
     let mut validation = cfg!(debug_assertions) || smoke;
     let mut model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -54,6 +60,8 @@ pub fn run() -> Result<()> {
     Application::initialize(&model, validation, orbit)?.run(smoke, limit)
 }
 
+/// Application lifecycle: initialize, load data, run, shutdown.
+/// Fields are ordered so the Vulkan renderer drops before the window and SDL.
 struct Application {
     renderer: Renderer,
     window: sdl3::video::Window,
@@ -62,6 +70,7 @@ struct Application {
 }
 
 impl Application {
+    /// Import the CPU scene and select its initial camera before creating GPU resources.
     fn load_data(model: &std::path::Path, orbit: bool) -> Result<(Scene, crate::camera::Camera)> {
         let scene = Scene::load_gltf(model)?;
         let mut camera = scene.initial_camera()?;
@@ -71,8 +80,13 @@ impl Application {
         Ok((scene, camera))
     }
 
+    /// Create SDL, the window, and the renderer; the renderer uploads the imported scene to the GPU.
     fn initialize(model: &std::path::Path, validation: bool, orbit: bool) -> Result<Self> {
+        // SDL handles the operating system's window and input events. The builder
+        // configures a Vulkan-capable window; build() creates the actual window.
         let (scene, camera) = Self::load_data(model, orbit)?;
+        // SDL is a cross-platform library: it hides operating-system differences
+        // in windows and input. Its context must outlive the window and event pump.
         let sdl = sdl3::init()?;
         let video = sdl.video()?;
         let window = video
@@ -88,6 +102,7 @@ impl Application {
         if !mouse.relative_mouse_mode(&window) {
             return Err(format!("Cannot enable relative mouse mode: {}", sdl3::get_error()).into());
         }
+        // The window and SDL must outlive the renderer's Vulkan surface.
         let renderer = Renderer::new(&window, validation, scene)?;
         Ok(Self {
             renderer,
@@ -97,7 +112,9 @@ impl Application {
         })
     }
 
+    /// Process window and input events, update the camera, and ask the renderer to submit frames until exit.
     fn run(self, smoke: bool, limit: Option<u64>) -> Result<()> {
+        // Locals drop in reverse binding order on every early return.
         let Self {
             sdl,
             mut window,
@@ -106,6 +123,7 @@ impl Application {
         } = self;
         let mouse = sdl.mouse();
         let mut capture_mouse = true;
+        // The event pump collects SDL window and input events for the loop below.
         let mut events = sdl.event_pump()?;
         let started = Instant::now();
         let mut ticks = 0;
@@ -113,8 +131,12 @@ impl Application {
         let mut diagnostics = diagnostics::Diagnostics::new();
         let mut previous_time = Instant::now();
         let mut smoothed_mouse = glam::Vec2::ZERO;
+        // The label lets `break 'running` exit this outer loop from inside the event
+        // loop. `match` chooses a branch by the event's enum variant; `_` ignores others.
         'running: loop {
             let mut mouse_delta = glam::Vec2::ZERO;
+            // Events report changes (for example, a key press or window resize).
+            // Held movement keys are queried separately through keyboard_state.
             for event in events.poll_iter() {
                 match event {
                     Event::Quit { .. }
@@ -137,6 +159,7 @@ impl Application {
                         repeat: false,
                         ..
                     } if window.has_input_focus() && !minimized => camera.jump(),
+                    // Key-up toggles once per press, independently of keyboard repeat.
                     Event::KeyUp {
                         scancode: Some(Scancode::Grave),
                         ..
@@ -179,6 +202,8 @@ impl Application {
                         mouse.set_relative_mouse_mode(&window, capture_mouse);
                     }
                     Event::Window { win_event, .. } => match win_event {
+                        // Stop reading look/movement while another application has
+                        // focus. Restore the user's capture preference on return.
                         WindowEvent::FocusLost => mouse.set_relative_mouse_mode(&window, false),
                         WindowEvent::FocusGained => {
                             mouse.set_relative_mouse_mode(&window, capture_mouse)
@@ -196,6 +221,7 @@ impl Application {
                     _ => (),
                 }
             }
+            // Exercise lifecycle paths as well as the glTF scene in a finite run.
             if smoke {
                 match ticks {
                     5 | 45 | 75 => diagnostics.toggle(),
@@ -245,6 +271,7 @@ impl Application {
             }
             ticks += 1;
             let now = Instant::now();
+            // Clamp long pauses so restoring the window cannot cause a camera jump.
             let delta = now.duration_since(previous_time).as_secs_f32().min(0.1);
             previous_time = now;
             if window.has_input_focus() && !minimized && capture_mouse {
@@ -261,12 +288,16 @@ impl Application {
                 camera.mouse_look(-0.5, if ticks < 100 { -0.2 } else { 0.2 });
                 camera.move_axes(0.25, 0.5, 0.0, delta);
             }
+            // Render using actual pixels, which can differ from logical window units
+            // on a high-DPI display. A minimized window may have no drawable area.
             let (width, height) = window.size_in_pixels();
             if minimized || width == 0 || height == 0 {
                 diagnostics.reset();
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
+            // render can return successfully without submitting during resize. Count
+            // only actual submissions for FPS and the finite-run frame limit.
             let previous_frames = renderer.submitted_frames();
             renderer.render(width, height, diagnostics.label(), &camera)?;
             if renderer.submitted_frames() > previous_frames {
@@ -293,7 +324,9 @@ impl Application {
         Self::shutdown(renderer)
     }
 
+    /// Drop the renderer while the window still exists, then report any validation errors raised during cleanup.
     fn shutdown(renderer: Renderer) -> Result<()> {
+        // Count validation messages emitted during teardown too.
         drop(renderer);
         let errors = validation_errors();
         if errors != 0 {

@@ -2825,6 +2825,7 @@
 				"index":0
 			},
 			"pbrMetallicRoughness":{
+				"baseColorFactor":[0.6, 0.32, 0.16, 1],
 				"baseColorTexture":{
 					"index":1
 				},
@@ -2838,12 +2839,7 @@
 			"doubleSided":true,
 			"name":"Storage",
 			"pbrMetallicRoughness":{
-				"baseColorFactor":[
-					0.4699060320854187,
-					0.4699060320854187,
-					0.4699060320854187,
-					1
-				],
+				"baseColorFactor":[0.28, 0.15, 0.075, 1],
 				"metallicFactor":0,
 				"roughnessFactor":0.5
 			}

@@ -1,3 +1,4 @@
+//! FPS sampling and a small bitmap overlay without a font dependency.
 use ash::{Device, vk};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,7 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    /// Initialize the FPS sampler and its initial display label.
     pub fn new() -> Self {
         Self {
             visible: false,
@@ -18,17 +20,21 @@ impl Diagnostics {
         }
     }
 
+    /// Show or hide the overlay and restart the sampling interval.
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
         self.reset();
     }
 
+    /// Exclude time spent paused/minimized from the next FPS sample.
     pub fn reset(&mut self) {
         self.started = Instant::now();
         self.frames = 0;
         self.label = "FPS: --".into();
     }
 
+    /// Average submitted frames over half a second to keep the label readable.
+    /// This measures application submission rate, not individual GPU execution time.
     pub fn record_frame(&mut self, now: Instant) {
         if !self.visible {
             return;
@@ -42,11 +48,14 @@ impl Diagnostics {
         }
     }
 
+    /// Borrow the stored string as &str; None tells the renderer to skip the overlay.
+    /// The returned text cannot outlive the Diagnostics value that owns it.
     pub fn label(&self) -> Option<&str> {
         self.visible.then_some(self.label.as_str())
     }
 }
 
+// Seven rows of five bits each: bit 4 is the leftmost pixel, bit 0 the rightmost.
 fn glyph(character: char) -> [u8; 7] {
     match character {
         'F' => [31, 16, 16, 30, 16, 16, 16],
@@ -68,7 +77,9 @@ fn glyph(character: char) -> [u8; 7] {
     }
 }
 
+/// Clip rectangles so resizing to a tiny window still produces valid commands.
 fn rect(extent: vk::Extent2D, x: u32, y: u32, width: u32, height: u32) -> Option<vk::ClearRect> {
+    // Saturating subtraction stops at zero instead of underflowing unsigned ints.
     let width = width.min(extent.width.saturating_sub(x));
     let height = height.min(extent.height.saturating_sub(y));
     (width > 0 && height > 0).then_some(vk::ClearRect {
@@ -84,6 +95,9 @@ fn rect(extent: vk::Extent2D, x: u32, y: u32, width: u32, height: u32) -> Option
     })
 }
 
+/// Draw after the scene so diagnostics stay visible over scene geometry.
+/// SAFETY: command must be recording inside rendering with color attachment 0,
+/// a single layer, and a render area covering extent.
 pub unsafe fn draw(device: &Device, command: vk::CommandBuffer, extent: vk::Extent2D, label: &str) {
     const SCALE: u32 = 3;
     const MARGIN: u32 = 12;
@@ -92,6 +106,8 @@ pub unsafe fn draw(device: &Device, command: vk::CommandBuffer, extent: vk::Exte
     let height = 7 * SCALE + 2 * PADDING;
     let x = extent.width.saturating_sub(width + MARGIN);
     let y = MARGIN.min(extent.height.saturating_sub(height));
+    // Clear small rectangles directly in the active color attachment. This draws
+    // the bitmap without a text shader, font texture, or additional pipeline.
     let attachment = |color| {
         vk::ClearAttachment::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -139,6 +155,7 @@ pub unsafe fn draw(device: &Device, command: vk::CommandBuffer, extent: vk::Exte
 mod tests {
     use super::*;
 
+    /// Check that samples frames and resets on toggle.
     #[test]
     fn samples_frames_and_resets_on_toggle() {
         let mut diagnostics = Diagnostics::new();
@@ -156,6 +173,7 @@ mod tests {
         assert_eq!(diagnostics.frames, 0);
     }
 
+    /// Check that clips rectangles to tiny windows.
     #[test]
     fn clips_rectangles_to_tiny_windows() {
         let extent = vk::Extent2D {

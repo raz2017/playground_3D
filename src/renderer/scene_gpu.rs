@@ -1,9 +1,13 @@
+//! Own scene buffers, texture array, and per-frame draw data.
 use super::{Context, FRAMES_IN_FLIGHT, Result, image_range};
 use crate::{camera::Camera, resources::Scene};
 use ash::{Device, vk};
 use std::sync::Arc;
 use vk_mem::Alloc;
 
+/// Own a Vulkan buffer and its VMA allocation together. pub(super) exposes this
+/// type to the parent renderer module. Arc shares the allocator's ownership;
+/// it does not by itself ensure that the GPU has finished using this buffer.
 pub(super) struct Buffer {
     allocator: Arc<vk_mem::Allocator>,
     pub handle: vk::Buffer,
@@ -13,6 +17,8 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    /// Allocate CPU-writable memory for frame/staging data, or prefer GPU memory
+    /// for static resources. Usage flags declare which operations are permitted.
     fn new(
         context: &Context,
         size: usize,
@@ -23,6 +29,9 @@ impl Buffer {
         let info = vk::BufferCreateInfo::default()
             .size(size.max(4) as u64)
             .usage(usage);
+        // VMA uses these preferences and flags to select a compatible memory
+        // type. Host-visible staging data can be mapped; static data prefers
+        // device memory and is populated by a recorded GPU copy.
         let allocation_info = vk_mem::AllocationCreateInfo {
             usage: if host {
                 vk_mem::MemoryUsage::AutoPreferHost
@@ -37,6 +46,7 @@ impl Buffer {
             ..Default::default()
         };
         let (handle, allocation) = unsafe { allocator.create_buffer(&info, &allocation_info)? };
+        // This is a GPU address for shader buffer references, not a CPU pointer.
         let address = if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
             unsafe {
                 context.device().get_buffer_device_address(
@@ -55,11 +65,15 @@ impl Buffer {
         })
     }
 
+    /// Copy a borrowed byte slice into host-accessible memory. The caller must
+    /// ensure no pending GPU work reads the bytes being overwritten.
     fn write(&mut self, data: &[u8]) -> Result<()> {
         if data.len() > self.size {
             return Err("Scene buffer capacity exceeded".into());
         }
         unsafe {
+            // Mapping gives a CPU pointer. Flush makes writes visible even when
+            // memory is not host-coherent; unmap releases this temporary mapping.
             let mapped = self.allocator.map_memory(&mut self.allocation)?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), mapped, data.len());
             let result = self
@@ -71,6 +85,8 @@ impl Buffer {
         Ok(())
     }
 
+    /// Stage static data in CPU-visible memory and record a copy to GPU memory.
+    /// Recording is deferred execution, so Upload retains the staging buffer.
     fn upload(
         context: &Context,
         upload: &mut Upload,
@@ -108,6 +124,7 @@ impl Buffer {
 }
 
 impl Drop for Buffer {
+    /// Release the Vulkan buffer and its associated VMA allocation after GPU use has finished.
     fn drop(&mut self) {
         unsafe {
             self.allocator
@@ -116,6 +133,8 @@ impl Drop for Buffer {
     }
 }
 
+// An image owns pixels/memory; its view describes how shaders access those pixels.
+// Cloning ash::Device copies the API wrapper, not the underlying Vulkan device.
 struct TextureImage {
     device: Device,
     allocator: Arc<vk_mem::Allocator>,
@@ -125,6 +144,7 @@ struct TextureImage {
 }
 
 impl TextureImage {
+    /// Create a sampled GPU image and record the staging copy and layout transitions needed before shader reads.
     fn upload(
         context: &Context,
         upload: &mut Upload,
@@ -137,6 +157,8 @@ impl TextureImage {
             height: source.height,
             depth: 1,
         };
+        // Base-color textures use sRGB: sampling decodes RGB to linear values
+        // for lighting. Alpha is not sRGB-decoded. This renderer uploads one mip.
         let format = if source.srgb {
             vk::Format::R8G8B8A8_SRGB
         } else {
@@ -185,6 +207,8 @@ impl TextureImage {
         )?;
         staging.write(&source.rgba)?;
         unsafe {
+            // Discard initial contents and transition to the layout needed for
+            // transfer writes. Layout transitions are recorded GPU operations.
             let before = [vk::ImageMemoryBarrier2::default()
                 .dst_stage_mask(vk::PipelineStageFlags2::COPY)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -212,6 +236,8 @@ impl TextureImage {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
+            // Make copy writes visible to fragment sampling and switch layouts.
+            // Stage masks identify operations; access masks identify memory uses.
             let after = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -234,6 +260,7 @@ impl TextureImage {
 }
 
 impl Drop for TextureImage {
+    /// Destroy the image view before freeing the image and its VMA allocation.
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_image_view(self.view, None);
@@ -243,6 +270,8 @@ impl Drop for TextureImage {
     }
 }
 
+/// One startup command buffer batches copies. Waiting once at finish is simple
+/// for static scene loading; normal rendering instead waits per frame slot.
 struct Upload {
     device: Device,
     pool: vk::CommandPool,
@@ -251,6 +280,7 @@ struct Upload {
 }
 
 impl Upload {
+    /// Begin a one-time command buffer for batching startup transfers on the graphics queue.
     fn new(context: &Context) -> Result<Self> {
         let device = context.device().clone();
         let pool = unsafe {
@@ -283,8 +313,11 @@ impl Upload {
         Ok(upload)
     }
 
+    /// Make transfer writes visible to later GPU reads, submit the batch, and wait before releasing staging memory.
     fn finish(&self, context: &Context) -> Result<()> {
         unsafe {
+            // Buffer copies must become visible to vertex pulling and index fetch.
+            // Texture sampling dependencies were recorded per image above.
             let barriers = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COPY)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -314,14 +347,18 @@ impl Upload {
 }
 
 impl Drop for Upload {
+    /// Destroy the temporary command pool; its command buffer is freed with it.
     fn drop(&mut self) {
         unsafe {
+            // Also covers an error after submission: staging memory stays alive until idle.
             let _ = self.device.device_wait_idle();
             self.device.destroy_command_pool(self.pool, None);
         }
     }
 }
 
+// Each frame slot has its own writable data so the CPU does not overwrite the
+// previous frame's commands/matrices while the GPU is still reading them.
 struct FrameData {
     indirect: Buffer,
     items: Buffer,
@@ -359,6 +396,7 @@ pub(super) struct SceneGpu {
 }
 
 impl SceneGpu {
+    /// Upload static scene data, create texture descriptors, and allocate frame-local data used by draws.
     pub fn new(context: &Context, scene: Scene) -> Result<Self> {
         let count = u32::try_from(scene.draws(glam::Mat4::IDENTITY)?.0.len())?;
         let props = unsafe {
@@ -400,7 +438,10 @@ impl SceneGpu {
             started: std::time::Instant::now(),
             flashlight_on: true,
         };
+        // Declare upload after gpu: on failure it waits before gpu resources are dropped.
         let mut upload = Upload::new(context)?;
+        // bytemuck::cast_slice borrows Pod arrays as bytes without allocating or
+        // serializing. The Rust/GLSL layout agreement is checked in nodeworld's tests.
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         gpu.vertex = Some(Buffer::upload(
@@ -430,6 +471,7 @@ impl SceneGpu {
         Ok(gpu)
     }
 
+    /// Record an upload for each CPU image; staging buffers stay alive until the upload finishes.
     fn upload_images(&mut self, context: &Context, upload: &mut Upload) -> Result<()> {
         for source in &self.scene.images {
             self.images
@@ -438,6 +480,7 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Create Vulkan samplers that control texture filtering and addressing.
     fn create_samplers(&mut self) -> Result<()> {
         for texture in &self.scene.textures {
             let sampler = unsafe {
@@ -458,13 +501,18 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Create the descriptor layout, pool, and set used by the shader texture array.
     fn create_descriptor_sets(&mut self, texture_count: u32) -> Result<()> {
         unsafe {
+            // One descriptor set exposes all textures at binding 0. A descriptor
+            // pairs each image view with a sampler; material indices select entries.
             let bindings = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(texture_count)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            // These match the descriptor-indexing features enabled on the device.
+            // This scene fills every entry and writes them only during startup.
             let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
             let mut binding_flags =
@@ -496,6 +544,7 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Connect image views and samplers to descriptor array entries that fragment shaders can index.
     fn update_texture_descriptors(&self) {
         unsafe {
             let infos: Vec<_> = self
@@ -521,6 +570,7 @@ impl SceneGpu {
         }
     }
 
+    /// Allocate per-frame CPU-writable buffers for draw commands, render items, and lights.
     fn create_resource_buffers(&mut self, context: &Context, count: u32) -> Result<()> {
         let storage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -550,11 +600,13 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Refresh a frame slot after Renderer has waited for its timeline value.
     pub fn prepare(&mut self, frame: usize, camera: &Camera, extent: vk::Extent2D) -> Result<()> {
         self.scene.update_camera(camera);
         let (commands, items) = self
             .scene
             .draws(camera.view_projection(extent.width as f32 / extent.height as f32))?;
+        // Ash's command is repr(C), five initialized 32-bit fields without padding.
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 commands.as_ptr().cast::<u8>(),
@@ -589,6 +641,8 @@ impl SceneGpu {
         Ok(())
     }
 
+    /// Record indexed draws; the GPU later reads draw arguments from a buffer
+    /// (indirect drawing), instead of receiving each argument in a separate call.
     pub fn draw(&self, command: vk::CommandBuffer, layout: vk::PipelineLayout, frame: usize) {
         unsafe {
             self.device.cmd_bind_descriptor_sets(
@@ -599,6 +653,7 @@ impl SceneGpu {
                 &[self.set],
                 &[],
             );
+            // Push constants reference frame buffers and carry camera and light counts.
             self.device.cmd_push_constants(
                 command,
                 layout,
@@ -612,6 +667,7 @@ impl SceneGpu {
                 0,
                 vk::IndexType::UINT32,
             );
+            // Split unusually large scenes at the hardware multi-draw limit.
             let mut first = 0;
             while first < self.draw_count {
                 let count = (self.draw_count - first).min(self.max_draw_count);
@@ -629,8 +685,10 @@ impl SceneGpu {
 }
 
 impl Drop for SceneGpu {
+    /// Release scene-owned Vulkan descriptor and sampler objects after the renderer has waited for GPU work.
     fn drop(&mut self) {
         unsafe {
+            // Renderer normally waits first; this also covers initialization failures.
             let _ = self.device.device_wait_idle();
             self.device.destroy_descriptor_pool(self.pool, None);
             self.device.destroy_descriptor_set_layout(self.layout, None);
