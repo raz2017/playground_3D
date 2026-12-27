@@ -120,6 +120,9 @@ impl Scene {
     /// Import material factors and texture references, using fallback textures where needed.
     fn load_materials(&mut self, document: &gltf::Document) -> Result<()> {
         for material in document.materials() {
+            if material.name() == Some("Trash can - painted steel") {
+                crate::debug_trace::stop(0);
+            }
             let pbr = material.pbr_metallic_roughness();
             if pbr
                 .base_color_texture()
@@ -166,6 +169,9 @@ impl Scene {
         buffers: &[gltf::buffer::Data],
     ) -> Result<()> {
         for mesh in document.meshes() {
+            if mesh.name() == Some("Trash can") {
+                crate::debug_trace::stop(1);
+            }
             let mut primitives = Vec::new();
             for primitive in mesh.primitives() {
                 if primitive.mode() != gltf::mesh::Mode::Triangles {
@@ -293,6 +299,9 @@ impl Scene {
 
     /// Convert a glTF node's local transform and references into the renderer's scene representation.
     fn import_node(node: gltf::Node<'_>) -> Result<Node> {
+        if node.name() == Some("Trash can - second instance") {
+            crate::debug_trace::stop(2);
+        }
         if node.skin().is_some() {
             return Err("Skinned meshes are not supported".into());
         }
@@ -435,6 +444,9 @@ impl Scene {
                 return Err("Cycle in glTF node hierarchy".into());
             }
             let node = &self.nodes[id];
+            if node.name == "Trash can - second instance" {
+                crate::debug_trace::stop(3);
+            }
             // Column-vector math applies the local transform first, then parent.
             let world = parent * node.local;
             // The vertex shader inverts world for normals; singular matrices fail.

@@ -438,6 +438,14 @@ impl SceneGpu {
             started: std::time::Instant::now(),
             flashlight_on: true,
         };
+        if gpu
+            .scene
+            .nodes
+            .iter()
+            .any(|node| node.name == "Trash can - second instance")
+        {
+            crate::debug_trace::stop(4);
+        }
         // Declare upload after gpu: on failure it waits before gpu resources are dropped.
         let mut upload = Upload::new(context)?;
         // bytemuck::cast_slice borrows Pod arrays as bytes without allocating or
@@ -606,6 +614,14 @@ impl SceneGpu {
         let (commands, items) = self
             .scene
             .draws(camera.view_projection(extent.width as f32 / extent.height as f32))?;
+        if self
+            .scene
+            .nodes
+            .iter()
+            .any(|node| node.name == "Trash can - second instance")
+        {
+            crate::debug_trace::stop(5);
+        }
         // Ash's command is repr(C), five initialized 32-bit fields without padding.
         let bytes = unsafe {
             std::slice::from_raw_parts(
@@ -644,6 +660,14 @@ impl SceneGpu {
     /// Record indexed draws; the GPU later reads draw arguments from a buffer
     /// (indirect drawing), instead of receiving each argument in a separate call.
     pub fn draw(&self, command: vk::CommandBuffer, layout: vk::PipelineLayout, frame: usize) {
+        if self
+            .scene
+            .nodes
+            .iter()
+            .any(|node| node.name == "Trash can - second instance")
+        {
+            crate::debug_trace::stop(6);
+        }
         unsafe {
             self.device.cmd_bind_descriptor_sets(
                 command,

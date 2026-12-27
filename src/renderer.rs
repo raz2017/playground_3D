@@ -30,6 +30,7 @@ use vk_mem::Alloc;
 mod scene_gpu;
 use crate::{camera::Camera, resources::Scene};
 use scene_gpu::SceneGpu;
+use rand::seq::IndexedRandom;
 
 /// A shared result type: success holds T, failure holds a heap-allocated error.
 /// `dyn Error` lets SDL, Vulkan, shader compilation, and parsing errors use one type.
@@ -596,6 +597,7 @@ pub struct Renderer {
     submitted: u64,
     resize: bool,
     recreations: u64,
+    background_color: [f32;4]
 }
 
 impl Renderer {
@@ -614,6 +616,8 @@ impl Renderer {
             submitted: 0,
             resize: true,
             recreations: 0,
+            background_color: [0.15,0.15, 1.0,1.0]
+
         };
         renderer.scene = Some(SceneGpu::new(&renderer.context, scene)?);
         renderer.create_sync_resources()?;
@@ -894,6 +898,31 @@ impl Renderer {
         }
     }
 
+    pub fn toggle_world_background(&mut self){
+        println!("Changing World Color");
+        self.background_color = self.get_next_background_color();
+    }
+
+    pub fn get_next_background_color(&mut self) -> [f32;4] {
+        let colors: [[f32; 4]; 4] = [
+            [0.15, 0.15, 1.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0,0.0, 1.0]
+        ];
+
+        
+        let mut rng = rand::rng();
+        let mut new_color = *colors.choose(&mut rng).unwrap();
+
+        while self.background_color == new_color{
+            rng = rand::rng();
+            new_color = *colors.choose(&mut rng).unwrap();
+        }
+
+        return new_color;    
+    }
+
     /// Draw and present one frame: wait for a reusable frame slot, acquire an image, record transitions and drawing commands, submit them, then request presentation.
     pub fn render(
         &mut self,
@@ -1005,7 +1034,7 @@ impl Renderer {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(vk::ClearValue {
                     color: vk::ClearColorValue {
-                        float32: [0.15, 0.15, 1.0, 1.0],
+                        float32: self.background_color,
                     },
                 })];
             let depth_attach = vk::RenderingAttachmentInfo::default()

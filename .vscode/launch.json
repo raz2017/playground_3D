@@ -9,6 +9,25 @@
             "args": [],
             "cwd": "${workspaceFolder}",
             "preLaunchTask": "cargo build hello_rust"
+        },
+        {
+            "name": "Trace new modular-demo item (Windows)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/hello_rust.exe",
+            "args": [
+                "--model",
+                "assets/modular-demo/modular-demo.gltf",
+                "--no-validation"
+            ],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "cargo build hello_rust",
+            "environment": [
+                {
+                    "name": "TRACE_NEW_ITEM",
+                    "value": "1"
+                }
+            ]
         }
     ]
 }

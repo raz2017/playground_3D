@@ -1,6 +1,7 @@
 //! Application entry point; the event loop is in `application`.
 mod application;
 mod camera;
+mod debug_trace;
 mod diagnostics;
 mod nodeworld;
 mod renderer;

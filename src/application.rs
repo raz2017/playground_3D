@@ -67,6 +67,7 @@ struct Application {
     window: sdl3::video::Window,
     sdl: sdl3::Sdl,
     camera: crate::camera::Camera,
+    capture_mouse: bool,
 }
 
 impl Application {
@@ -99,7 +100,7 @@ impl Application {
         let mouse = sdl.mouse();
         let capture_mouse = true;
         mouse.set_relative_mouse_mode(&window, capture_mouse);
-        if !mouse.relative_mouse_mode(&window) {
+        if capture_mouse && !mouse.relative_mouse_mode(&window) {
             return Err(format!("Cannot enable relative mouse mode: {}", sdl3::get_error()).into());
         }
         // The window and SDL must outlive the renderer's Vulkan surface.
@@ -109,6 +110,7 @@ impl Application {
             window,
             sdl,
             camera,
+            capture_mouse,
         })
     }
 
@@ -120,9 +122,9 @@ impl Application {
             mut window,
             mut camera,
             mut renderer,
+            mut capture_mouse,
         } = self;
         let mouse = sdl.mouse();
-        let mut capture_mouse = true;
         // The event pump collects SDL window and input events for the loop below.
         let mut events = sdl.event_pump()?;
         let started = Instant::now();
@@ -170,6 +172,11 @@ impl Application {
                             if camera.fly { "fly" } else { "walk" }
                         );
                     }
+                    Event::KeyUp {
+                        scancode: Some(Scancode::B),
+                        ..
+                    } => renderer.toggle_world_background(),
+
                     Event::KeyUp {
                         scancode: Some(Scancode::F2),
                         ..

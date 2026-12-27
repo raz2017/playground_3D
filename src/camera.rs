@@ -225,6 +225,7 @@ impl Camera {
             axis(Scancode::Up, Scancode::Down),
             dt,
         );
+
     }
 
     /// Movement axes are separate from SDL so camera behavior can be unit-tested.

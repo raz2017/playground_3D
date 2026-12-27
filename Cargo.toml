@@ -22,6 +22,7 @@ sdl3 = { version = "0.20", features = ["build-from-source-static", "ash"] }
 # glam provides vectors, matrices and quaternions for transforms and the camera.
 gltf = { version = "1.4", features = ["KHR_lights_punctual"] }
 glam = "0.30"
+rand = "0.10.5"
 
 # Build native SDL with the release C runtime, matching Rust and the Vulkan SDK.
 # The application's Rust code retains its normal debug information.
